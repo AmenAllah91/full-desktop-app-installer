@@ -26,11 +26,15 @@ from services.captureFingerPrint import FingerprintCapture
 from services.machinesService import AccessMachineService
 from services.MachineMonitor import monitor_machine, make_rt_json,attempt_c3_reconnection
 from services.http_client import send_pointage as send_pointage_http
+from services.local_api_guard import install_local_command_guard, LOCAL_ORIGINS
+from services import local_task_queue
+from services.machine_watchdog import MachineWatchdog
+from services.machine_reload import reload_new_machines
 
 from flask import Flask, jsonify
 from flask_cors import CORS
 from queue import Queue
-from dotenv import load_dotenv, set_key
+from services.desktop_env import load_desktop_env
 
 from services.websocket import start_ws_server, send_pointage, start_machine_status_broadcast
 from services.zkem_adapter import ZkemAdapter
@@ -80,7 +84,7 @@ PLCOMPRO_URL=plcommpro.dll
 SPRING_BOOT_URL=http://localhost:8081
 DESKTOP_AGENT_URL=http://localhost:9998
 """
-        with open(ENV_FILE_PATH, 'w') as f:
+        with open(ENV_FILE_PATH, 'w', encoding='utf-8') as f:
             f.write(default_env_content)
         print(f"Created default .env file at: {ENV_FILE_PATH}")
 
@@ -92,8 +96,8 @@ TEMP_DIR = os.path.join(APP_DATA_DIR, 'temp')
 
 os.makedirs(TEMP_DIR, exist_ok=True)
 
-load_dotenv(dotenv_path=ENV_FILE_PATH)
 initialize_env_file()
+load_desktop_env(ENV_FILE_PATH)
 
 currentGymBranchId = int(os.getenv("GYM_BRANCH_ID"))
 tenant =os.getenv("TENANT")
@@ -110,7 +114,7 @@ device_queue = Queue()
 # Configuration constants
 DEVICE_IP = os.getenv("DEVICE_IP")
 DEVICE_PORT = os.getenv("DEVICE_PORT")
-FLASK_HOST = os.getenv("FLASK_HOST")
+FLASK_HOST = "127.0.0.1"  # API du poste ; le serveur ADMS des machines écoute séparément.
 FLASK_PORT = int(os.getenv("FLASK_PORT"))
 MAX_LOCK_RETRIES = 3
 LOCK_TIMEOUT = 10
@@ -118,7 +122,8 @@ QUEUE_TIMEOUT = 5
 MONITORING_INTERVAL = 0.1
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "http://localhost:4200"}}, supports_credentials=True)
+CORS(app, resources={r"/*": {"origins": list(LOCAL_ORIGINS)}}, supports_credentials=True)
+install_local_command_guard(app)
 @app.after_request
 def add_private_network_headers(response):
     response.headers["Access-Control-Allow-Private-Network"] = "true"
@@ -127,141 +132,9 @@ def add_private_network_headers(response):
 # ------------------------------------------------------------------ #
 # Watchdog — surveille les threads monitors et les redémarre si morts
 # ------------------------------------------------------------------ #
-class MachineWatchdog:
-    """
-    Surveille les threads de monitoring (C3 et ZKEM).
-    Si un thread meurt → backoff exponentiel → redémarrage automatique.
-    S'arrête proprement quand stop_event_monitoring est déclenché.
-    """
-
-    BASE_DELAY = 5
-    MAX_DELAY  = 120
-    CHECK_INTERVAL = 10
-    ZOMBIE_TIMEOUT = 300
-
-    def __init__(self):
-        # { machine_id: { "thread": Thread, "factory": callable, "delay": int } }
-        self._entries: dict = {}
-        self._watcher = threading.Thread(
-            target=self._watch_loop,
-            daemon=True,
-            name="MachineWatchdog"
-        )
-
-    def register(self, machine_id: int, factory: callable) -> None:
-        """
-        Démarre le thread et l'enregistre pour surveillance.
-        factory = callable sans argument qui retourne un Thread prêt (non démarré).
-        """
-        t = factory()
-        t.start()
-        self._entries[machine_id] = {
-            "thread":  t,
-            "factory": factory,
-            "delay":   self.BASE_DELAY,
-        }
-        logging.info("🐕 Watchdog enregistré — machine %s (%s)", machine_id, t.name)
-
-    def start(self) -> None:
-        self._watcher.start()
-        logging.info("🐕 Watchdog démarré")
-
-    def _get_adapter(self, machine_id: int):
-        ctx = DeviceManager.get(machine_id)
-        if ctx:
-            return ctx.adapter
-        try:
-            from services.v2.device_manager_v2 import DeviceManagerV2
-            ctx2 = DeviceManagerV2.get(machine_id)
-            if ctx2:
-                return ctx2.adapter
-        except Exception:
-            pass
-        return None
-
-    def _watch_loop(self) -> None:
-        while not stop_event_monitoring.is_set():
-            time.sleep(self.CHECK_INTERVAL)
-
-            for mid, entry in self._entries.items():
-                if stop_event_monitoring.is_set():
-                    break
-
-                thread = entry["thread"]
-                thread_alive = thread.is_alive()
-                is_zombie = False
-
-                if thread_alive:
-                    adapter = self._get_adapter(mid)
-                    if adapter is not None and adapter.last_seen is not None:
-                        elapsed = time.time() - adapter.last_seen
-                        if elapsed >= self.ZOMBIE_TIMEOUT:
-                            is_zombie = True
-                            logging.error(
-                                "🧟 [Watchdog] Thread ZOMBIE — machine %s, "
-                                "dernier événement il y a %.0fs (seuil=%ss)",
-                                mid, elapsed, self.ZOMBIE_TIMEOUT
-                            )
-
-                if not thread_alive or is_zombie:
-                    delay = entry["delay"]
-
-                    if not thread_alive:
-                        logging.error(
-                            "💀 [Watchdog] Thread mort — machine %s, "
-                            "redémarrage dans %ss", mid, delay
-                        )
-                    else:
-                        logging.error(
-                            "🧟 [Watchdog] Redémarrage thread zombie — "
-                            "machine %s dans %ss", mid, delay
-                        )
-
-                    elapsed = 0
-                    while elapsed < delay and not stop_event_monitoring.is_set():
-                        time.sleep(1)
-                        elapsed += 1
-
-                    if stop_event_monitoring.is_set():
-                        break
-
-                    if thread_alive and is_zombie:
-                        logging.info(
-                            "🪦 [Watchdog] Attente arrêt ancien thread zombie %s...", mid
-                        )
-
-                    new_thread = entry["factory"]()
-                    new_thread.start()
-                    entry["thread"] = new_thread
-                    entry["delay"] = min(delay * 2, self.MAX_DELAY)
-                    logging.info(
-                        "♻️ [Watchdog] Thread redémarré — machine %s (%s)",
-                        mid, new_thread.name
-                    )
-                else:
-                    entry["delay"] = self.BASE_DELAY
-
-        logging.info("🛑 [Watchdog] Arrêté")
-
-
-# ------------------------------------------------------------------ #
-# (reste du code inchangé)
-# ------------------------------------------------------------------ #
-
 def initialize_task_queue_db():
     """Initialize the SQLite database for task queue."""
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS task_queue (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_data TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'PENDING',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    conn.commit()
-    conn.close()
+    local_task_queue.initialize(DB_FILE)
 
 
 def resource_path(relative_path: str, subfolder: str = None) -> str:
@@ -340,21 +213,12 @@ def start_spring():
 
 def add_task_to_queue(task):
     """Add a task to the SQLite queue."""
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("INSERT INTO task_queue (task_data, status) VALUES (?, 'PENDING')", (json.dumps(task),))
-    conn.commit()
-    conn.close()
+    local_task_queue.enqueue(DB_FILE, task)
 
 
 def get_next_task_from_queue():
     """Retrieve the next PENDING task from the SQLite queue."""
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, task_data FROM task_queue WHERE status = 'PENDING' ORDER BY created_at LIMIT 1")
-    task = cursor.fetchone()
-    conn.close()
-    return task
+    return local_task_queue.next_task(DB_FILE)
 
 
 def mark_task_as_completed(task_id):
@@ -380,7 +244,7 @@ def get_device_context(machine_id):
 
 
 def get_all_device_contexts():
-    return list(DeviceManager._registry.values())
+    return DeviceManager.all()
 
 
 def free_port(port, retries=3):
@@ -425,6 +289,7 @@ def process_device_queue() -> None:
     MAX_RETRIES = 3
     RETRY_SLEEP = 1
     WAIT_HANDLE = 1
+    pythoncom.CoInitialize()
     try:
         while not stop_event_monitoring.is_set():
             row = get_next_task_from_queue()
@@ -438,18 +303,29 @@ def process_device_queue() -> None:
                 ctx = DeviceManager.get(task["machineId"])
                 op = task["operation"]
                 pin = task["user_pin"]
+                if op not in {"ADD_USER", "DELETE_USER", "AUTHORIZE_USER", "UNAUTHORIZE_USER",
+                              "ADD_FINGERPRINT", "REMOVE_FINGERPRINT"} or pin in (None, ""):
+                    raise ValueError("Opération ou PIN invalide")
             except Exception as exc:
                 logging.error("Tâche #%s invalide : %s", task_id, exc)
-                mark_task_as_completed(task_id)
+                local_task_queue.fail_invalid(DB_FILE, task_id)
                 continue
 
             if ctx is None:
-                logging.warning("⚠️ Tâche #%s : machine %s non enregistrée, tâche ignorée",
+                logging.warning("⚠️ Tâche #%s : machine %s non enregistrée, mise en attente",
                                 task_id, task.get("machineId"))
-                mark_task_as_completed(task_id)
+                local_task_queue.defer(DB_FILE, task_id)
                 continue
 
             adapter = ctx.adapter
+            if ctx.machine.type == "TA_PUSH":
+                reason = ADMSAdapter.unsupported_attendance_operation(
+                    op, task.get("start_date"), task.get("end_date")
+                )
+                if reason:
+                    logging.error("Tâche #%s incompatible : %s", task_id, reason)
+                    local_task_queue.fail_unsupported(DB_FILE, task_id)
+                    continue
 
             for attempt in range(1, MAX_RETRIES + 1):
                 try:
@@ -464,8 +340,6 @@ def process_device_queue() -> None:
                         # PUSH: pas besoin de connect, l'appareil est déjà connecté
                         if not adapter.is_connected():
                             raise RuntimeError("Appareil PUSH non connecté")
-                    else:
-                        adapter.connect()
 
                     with ctx.lock:
                         if op == "ADD_USER":
@@ -474,7 +348,7 @@ def process_device_queue() -> None:
                                                   task["card_no"],
                                                   task["start_date"],
                                                   task["end_date"])
-                            if ok:
+                            if ok and ctx.machine.type != "TA_PUSH":
                                 ok = adapter.authorize_user(pin)
 
                         elif op == "DELETE_USER":
@@ -515,9 +389,9 @@ def process_device_queue() -> None:
                     time.sleep(RETRY_SLEEP)
 
             else:
-                logging.error("❌ Tâche #%s abandonnée après %s échecs",
+                logging.error("❌ Tâche #%s mise en attente après %s échecs",
                               task_id, MAX_RETRIES)
-                mark_task_as_completed(task_id)
+                local_task_queue.defer(DB_FILE, task_id)
     finally:
         pythoncom.CoUninitialize()
 
@@ -828,7 +702,7 @@ def test_add_user():
             "name": name,
         }
 
-        if ok:
+        if ok and ctx.machine.type != "TA_PUSH":
             # Aussi tester authorize
             ok_auth = adapter.authorize_user(pin)
             result["authorize_success"] = ok_auth
@@ -1010,7 +884,7 @@ def reconnect_machine(machine_id):
                 return jsonify({"status": "reconnected"}), 200
             return jsonify({"error": "Standalone reconnection failed"}), 500
 
-        if mtype == "PUSH":
+        if mtype in {"PUSH", "TA_PUSH"}:
             if isinstance(ctx.adapter, ADMSAdapter):
                 with ctx.lock:
                     ctx.adapter.disconnect()
@@ -1050,12 +924,20 @@ def enqueue_access_tasks():
     if not isinstance(data["machines"], list) or not data["machines"]:
         abort(400, "machines doit être une liste non vide")
 
-    queued = 0
+    tasks = []
     for m in data["machines"]:
-        if not REQUIRED_MACHINE.issubset(m):
+        if not isinstance(m, dict) or not REQUIRED_MACHINE.issubset(m):
             abort(400, "Chaque machine doit contenir id, addresseip, port, type")
+        ctx = get_device_context(m["id"])
+        machine_type = ctx.machine.type if ctx else m["type"]
+        if machine_type == "TA_PUSH":
+            reason = ADMSAdapter.unsupported_attendance_operation(
+                data["operation"], data["startDate"], data["endDate"]
+            )
+            if reason:
+                return jsonify({"error": reason, "machineId": m["id"]}), 422
 
-        task = {
+        tasks.append({
             "machineId": m["id"],
             "ip_address": m["addresseip"],
             "port": str(m["port"]),
@@ -1064,12 +946,12 @@ def enqueue_access_tasks():
             "operation": data["operation"],
             "card_no": data["cardNo"],
             "start_date": data["startDate"],
-            "end_date": data["endDate"]
-        }
-        add_task_to_queue(task)
-        queued += 1
+            "end_date": data["endDate"],
+        })
 
-    return jsonify({"status": "queued", "tasksQueued": queued}), 201
+    for task in tasks:
+        add_task_to_queue(task)
+    return jsonify({"status": "queued", "tasksQueued": len(tasks)}), 201
 
 
 REQUIRED_OPEN = {"gymBranchId", "machineId"}
@@ -1196,65 +1078,55 @@ def adms_status():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+_reload_lock = threading.Lock()
+
+
+def _new_monitor_thread(machine, ctx):
+    if machine.type == "C3":
+        return threading.Thread(target=monitor_machine, args=(ctx, stop_event_monitoring),
+                                daemon=True, name=f"RT-C3-{machine.id}")
+    if machine.type in {"PUSH", "TA_PUSH"}:
+        server = ADMSServer(port=8088)
+        server.register_adapter(ctx.adapter)
+        if not server.is_running():
+            server.start()
+        return threading.Thread(target=monitor_adms,
+                                args=(machine, ctx.adapter, stop_event_monitoring, tenant, currentGymBranchId),
+                                daemon=True, name=f"RT-PUSH-{machine.id}")
+    return threading.Thread(target=monitor_zkem,
+                            args=(machine, machine.addresseip, machine.port, 1,
+                                  stop_event_monitoring, tenant, currentGymBranchId),
+                            daemon=True, name=f"RT-ZK-{machine.id}")
+
+
 @app.route('/restart', methods=['POST'])
 def soft_restart():
-    logging.info("🔄 Soft restart demandé...")
+    # Ne pas lever stop_event_monitoring : il arrête aussi la file de commandes.
+    if not _reload_lock.acquire(blocking=False):
+        return jsonify({"status": "reloading"}), 409
 
-    def _do_soft_restart():
-        global watchdog
-        pythoncom.CoInitialize()  # ← ajout
-
-        # 1 — Arrêter les threads monitors
-        stop_event_monitoring.set()
-        time.sleep(3)
-
-        # 2 — Remettre le stop_event à zéro
-        stop_event_monitoring.clear()
-
-        # 3 — Vider le DeviceManager
-        DeviceManager._registry.clear()
-
-        # 4 — Recharger les machines
+    def _do_reload():
+        initialized = False
         try:
-            machines = machineService.get_access_machines(gym_branch_id, tenant)
-            logging.info("🔌 Machines rechargées : %s", machines)
-        except Exception as e:
-            logging.error("❌ Erreur rechargement machines : %s", e)
-            return
+            pythoncom.CoInitialize()
+            initialized = True
+            machines = machineService.get_access_machines(str(currentGymBranchId), tenant)
+            count = reload_new_machines(machines, DeviceManager, watchdog, tenant,
+                                        currentGymBranchId, _new_monitor_thread)
+            logging.info("Configuration rechargée : %s moniteur(s) ajouté(s)", count)
+        except Exception:
+            logging.exception("Rechargement des machines impossible")
+        finally:
+            if initialized:
+                pythoncom.CoUninitialize()
+            _reload_lock.release()
 
-        for m in machines:
-            DeviceManager.register(m, tenant, gym_branch_id)
-
-        # 5 — Nouveau watchdog
-        watchdog = MachineWatchdog()
-
-        for m in machines:
-            ctx = DeviceManager.register(m, tenant, gym_branch_id)
-            if m.type == "C3":
-                def make_c3(ctx=ctx):
-                    return threading.Thread(
-                        target=monitor_machine,
-                        args=(ctx, stop_event_monitoring),
-                        daemon=True,
-                        name=f"RT-C3-{ctx.machine.addresseip}"
-                    )
-                watchdog.register(m.id, make_c3)
-            else:
-                def make_zk(m=m):
-                    return threading.Thread(
-                        target=monitor_zkem,
-                        args=(m, m.addresseip, m.port, 1,
-                              stop_event_monitoring, tenant, gym_branch_id),
-                        daemon=True,
-                        name=f"RT-ZK-{m.addresseip}"
-                    )
-                watchdog.register(m.id, make_zk)
-
-        watchdog.start()
-        logging.info("✅ Soft restart terminé")
-
-    threading.Thread(target=_do_soft_restart, daemon=True, name="SoftRestart").start()
-    return jsonify({"status": "restarting"}), 200
+    try:
+        threading.Thread(target=_do_reload, daemon=True, name="ConfigReload").start()
+    except Exception:
+        _reload_lock.release()
+        raise
+    return jsonify({"status": "reloading"}), 202
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -1286,13 +1158,13 @@ def wait_for_angular(host="127.0.0.1", port=4200, timeout=120):
                 return False
             time.sleep(1)
 if __name__ == '__main__':
-    spring_thread = threading.Thread(target=start_spring)
-    spring_thread.start()
-    angular_thread = threading.Thread(target=start_angular)
-    angular_thread.start()
-    angular_thread.join()
-    spring_thread.join()
-    # threading.Thread(target=angular_watchdog).start()
+    # spring_thread = threading.Thread(target=start_spring)
+    # spring_thread.start()
+    # angular_thread = threading.Thread(target=start_angular)
+    # angular_thread.start()
+    # angular_thread.join()
+    # spring_thread.join()
+    # # threading.Thread(target=angular_watchdog).start()
 
     def handle_sigterm(signum, frame):
         logging.info("Reçu SIGTERM, fermeture propre en cours...")
@@ -1334,9 +1206,9 @@ if __name__ == '__main__':
                          name="DeviceQueueThread").start()
 
         global watchdog
-        watchdog = MachineWatchdog()
+        watchdog = MachineWatchdog(stop_event_monitoring)
         adms_server = None
-        has_push = any(m.type == "PUSH" for m in machines)
+        has_push = any(m.type in {"PUSH", "TA_PUSH"} for m in machines)
         if has_push:
             adms_server = ADMSServer(port=8088)
             adms_server.start()
@@ -1355,7 +1227,7 @@ if __name__ == '__main__':
 
                 watchdog.register(m.id, make_c3)
 
-            elif m.type == "PUSH":
+            elif m.type in {"PUSH", "TA_PUSH"}:
                 adapter = ctx.adapter
                 if adms_server:
                     adms_server.register_adapter(adapter)

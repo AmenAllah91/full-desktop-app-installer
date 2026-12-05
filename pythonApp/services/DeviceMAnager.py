@@ -20,7 +20,7 @@ class DeviceContext:
             from services.zkem_adapter import ZkemAdapter
             self.adapter = ZkemAdapter(machine)
 
-        elif machine.type == "PUSH":
+        elif machine.type in {"PUSH", "TA_PUSH"}:
             from services.adms_adapter import ADMSAdapter
             self.adapter = ADMSAdapter(machine)
 
@@ -42,20 +42,24 @@ class DeviceContext:
 
 class DeviceManager:
     _registry: dict[int, DeviceContext] = {}
+    _registry_lock = RLock()
 
     @classmethod
     def register(cls, machine, tenant, gym_branch_id):
-        if machine.id not in cls._registry:
-            cls._registry[machine.id] = DeviceContext(machine, tenant, gym_branch_id)
-        return cls._registry[machine.id]
+        with cls._registry_lock:
+            if machine.id not in cls._registry:
+                cls._registry[machine.id] = DeviceContext(machine, tenant, gym_branch_id)
+            return cls._registry[machine.id]
 
     # alias pratique
     register_machine = register
 
     @classmethod
     def get(cls, mid):
-        return cls._registry.get(mid)
+        with cls._registry_lock:
+            return cls._registry.get(mid)
 
     @classmethod
     def all(cls):
-        return cls._registry.values()
+        with cls._registry_lock:
+            return list(cls._registry.values())

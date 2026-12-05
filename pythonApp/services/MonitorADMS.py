@@ -20,6 +20,7 @@ from services.MachineMonitor import make_rt_json
 from services.websocket import send_pointage, send_machine_status
 from services.common import throttle_event
 from services.http_client import send_pointage as send_pointage_http
+from services.pointage_dispatch import diffuser_pointage
 
 
 def monitor_adms(machine: AccessMachine, adapter, stop_evt,
@@ -59,23 +60,20 @@ def monitor_adms(machine: AccessMachine, adapter, stop_evt,
                 porte_type=machine.porte_type or "ENTREE",
             )
 
-            try:
-                payload_dict = json.loads(payload)
-                send_pointage(payload_dict, gym_branch_id)
-                send_pointage_http(payload_dict, machine.id)
-            except Exception as ex:
-                logging.error("[WebSocket/HTTP] Erreur envoi: %s", ex)
+            payload_dict = json.loads(payload)
+            diffuser_pointage(payload_dict, gym_branch_id, machine.id,
+                               send_pointage, send_pointage_http)
 
             try:
                 adapter.event_count += 1
             except Exception:
                 pass
-            logging.info("📡 PUSH %s → %s", machine.addresseip, payload)
+            logging.debug("Pointage PUSH transmis pour la machine %s", machine.id)
 
         except Exception as e:
             logging.error("Erreur callback pointage ADMS: %s", e)
 
-    adms_server.on_attendance = on_attendance
+    adms_server.register_attendance_callback(adapter, on_attendance)
 
     logging.info("🟢 Monitor ADMS démarré pour %s (attente connexion...)", machine.addresseip)
 

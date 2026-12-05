@@ -5,3 +5,4 @@ class MachineType(Enum):
     STANDALONE_OLD_FIRMWARE = auto()  # Appareil autonome – ancien firmware
     STANDALONE_NEW_FIRMWARE = auto()  # Appareil autonome – nouveau firmware (zkemkeeper)
     PUSH = auto()                    # Appareil PUSH/ADMS (SpeedFace-V3L, ProFace...)
+    TA_PUSH = auto()                 # Pointage ADMS avec le protocole Attendance Push

@@ -15,6 +15,7 @@ from services.addAndAuthorizeUser import connect_to_device
 from services.websocket import send_pointage, send_machine_status_from_ctx
 from services.common import throttle_event
 from services.http_client import send_pointage as send_pointage_http
+from services.pointage_dispatch import diffuser_pointage
 
 PLCOMPRO_URL = getenv("PLCOMPRO_URL")
 if not PLCOMPRO_URL:
@@ -205,15 +206,12 @@ def monitor_machine(ctx: DeviceContext, stop_evt):
                 )
 
                 payload_dict = json.loads(payload)
-                try:
-                    send_pointage(payload_dict, BRANCH_ID)
-                    send_pointage_http(payload_dict, ctx.machine.id)
-                except Exception as ex:
-                    logging.error("[WebSocket] Erreur envoi WS/HTTP: %s", ex)
+                diffuser_pointage(payload_dict, BRANCH_ID, ctx.machine.id,
+                                   send_pointage, send_pointage_http)
 
                 ctx.adapter.last_seen = time.time()
                 ctx.adapter.event_count += 1
-                logging.info("📡 %s → %s", ip, payload)
+                logging.debug("Pointage C3 transmis pour la machine %s", ctx.machine.id)
 
             elif ret == 0:
                 last_successful_read = datetime.now()

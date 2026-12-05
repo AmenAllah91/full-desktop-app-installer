@@ -1,13 +1,15 @@
 import json
 import socket
 from datetime import datetime
-import pythoncom, win32com.client, ctypes, logging, time
-from typing import Union
-import pywintypes
+import pythoncom, win32com.client, logging, time
 
 from domain import AccessMachine
 from services.MachineMonitor import make_rt_json
 from services.websocket import send_pointage, send_machine_status
+from services.http_client import send_pointage as send_pointage_http
+from services.pointage_dispatch import diffuser_pointage
+from services.common import zk_sdk_lock, tcp_reachable
+from services.zkem_errors import zkem_last_error
 
 
 # ------------------------------------------------------------------ #
@@ -26,24 +28,6 @@ def has_comkey(value) -> bool:
 
 
 # ------------------------------------------------------------------ #
-# Helper : lecture compatible GetLastError (v1 ou v2)
-# ------------------------------------------------------------------ #
-def zkem_last_error(zk) -> Union[int, str]:
-    """
-    Lecture robuste du code d'erreur, toutes versions SDK.
-    """
-    try:                                    # firmware récent
-        return int(zk.GetLastError())
-    except (TypeError, pywintypes.com_error):
-        err = ctypes.c_long()
-        try:                                # firmware ancien
-            zk.GetLastError(err)
-            return err.value
-        except Exception:
-            return "?"
-
-
-# ------------------------------------------------------------------ #
 # 1) Classe réceptrice d'événements COM
 # ------------------------------------------------------------------ #
 class ZkemEvents:
@@ -59,6 +43,7 @@ class ZkemEvents:
     def OnAttTransactionEx(self, enroll, is_invalid,
                            state, verify,
                            Y, M, D, h, m, s, workcode):
+        self.last_event_time = time.time()
         ts = datetime(Y, M, D, h, m, s).strftime("%Y-%m-%d %H:%M:%S")
         payload = make_rt_json(
             machine_id = self.m.id,
@@ -72,11 +57,8 @@ class ZkemEvents:
             gym_branch_id = self.gym_branch_id,
             porte_type=self.m.porte_type or ""
         )
-        logging.info(payload)
-        try:
-            send_pointage(json.loads(payload), "1003")
-        except Exception as ex:
-            logging.error("[WebSocket] Erreur envoi WS: %s", ex)
+        diffuser_pointage(json.loads(payload), self.gym_branch_id, self.m.id,
+                           send_pointage, send_pointage_http)
 
         try:
             from services.DeviceMAnager import DeviceManager
@@ -95,33 +77,44 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
                  machine_number: int = 1, stop_evt=None,
                  tenant: str = "empire", gym_branch_id: str = "0"):
     pythoncom.CoInitialize()
+    base = None
     try:
-        # gencache.EnsureDispatch (et non Dispatch) est indispensable ici :
-        # WithEvents ne peut pas lier OnAttTransactionEx sur un objet en
-        # dispatch dynamique — la connexion et RegEvent réussissent quand
-        # même, mais aucun événement temps réel n'est jamais reçu.
-        try:
-            base = win32com.client.gencache.EnsureDispatch("zkemkeeper.ZKEM")
-        except Exception as ex:
-            logging.error(
-                "❌ gencache.EnsureDispatch a échoué pour zkemkeeper.ZKEM (%s) — "
-                "les événements temps réel ne seront pas détectés. Essayez de "
-                "vider le cache gencache (%%TEMP%%/gen_py) puis relancez.", ex
-            )
-            base = win32com.client.Dispatch("zkemkeeper.ZKEM")
+        # Machine éteinte : on sort tout de suite, sans jamais prendre le verrou
+        # SDK. Le watchdog relancera ce thread avec un backoff croissant, et le
+        # reste du parc continue de fonctionner normalement pendant ce temps.
+        if not tcp_reachable(ip, port):
+            logging.warning("⚠️ ZKEM %s:%s injoignable (TCP), thread non démarré", ip, port)
+            return
 
-        com_key = getattr(machine, "comKey", None)
-        if has_comkey(com_key):
+        # Toute la mise en place touche le SDK : elle doit être sérialisée avec
+        # les opérations venant des threads Flask, sous peine de violation
+        # d'accès dans la DLL (voir zk_sdk_lock).
+        with zk_sdk_lock:
             try:
-                base.SetCommPassword(int(com_key))
-                logging.info("ComKey détecté et appliqué pour %s : %s", ip, com_key)
+                base = win32com.client.gencache.EnsureDispatch("zkemkeeper.ZKEM")
             except Exception as ex:
-                logging.warning("⚠️ SetCommPassword impossible pour %s : %s", ip, ex)
-        else:
-            logging.info("Aucun comKey défini pour %s, on ne l'applique pas.", ip)
+                logging.error(
+                    "❌ gencache.EnsureDispatch a échoué pour zkemkeeper.ZKEM (%s) — "
+                    "les événements temps réel ne seront pas détectés. Essayez de "
+                    "vider le cache gencache (%%TEMP%%/gen_py) puis relancez.", ex
+                )
+                base = win32com.client.Dispatch("zkemkeeper.ZKEM")
 
-        if not base.Connect_Net(ip, port):
-            err = zkem_last_error(base)
+            com_key = getattr(machine, "comKey", None)
+            if has_comkey(com_key):
+                try:
+                    base.SetCommPassword(int(com_key))
+                    logging.info("ComKey appliqué pour %s", ip)
+                except Exception as ex:
+                    logging.warning("⚠️ SetCommPassword impossible pour %s : %s", ip, ex)
+            else:
+                logging.info("Aucun comKey défini pour %s, on ne l'applique pas.", ip)
+
+            connected = base.Connect_Net(ip, port)
+            if not connected:
+                err = zkem_last_error(base)
+
+        if not connected:
             logging.error("ZKEM connect KO %s:%s err=%s", ip, port, err)
             return
 
@@ -132,16 +125,18 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
             return _Events
 
         EventCls = _build_event_class(machine, ip, tenant, gym_branch_id)
-        win32com.client.WithEvents(base, EventCls)
+        # WithEvents crée le récepteur COM : le conserver pendant toute la surveillance.
+        with zk_sdk_lock:
+            events_instance = win32com.client.WithEvents(base, EventCls)
 
-        EVENT_MASK = 0xFFFF
-        if not base.RegEvent(machine_number, EVENT_MASK):
-            err = zkem_last_error(base)
-            logging.error("RegEvent KO %s err=%s", ip, err)
-            base.Disconnect()
-            return
+            EVENT_MASK = 0xFFFF
+            if not base.RegEvent(machine_number, EVENT_MASK):
+                err = zkem_last_error(base)
+                logging.error("RegEvent KO %s err=%s", ip, err)
+                base.Disconnect()
+                return
 
-        logging.info("🟢 RTLog ZKEM connecté %s:%s", ip, port)
+            logging.info("🟢 RTLog ZKEM connecté %s:%s", ip, port)
         try:
             from services.DeviceMAnager import DeviceManager
             ctx = DeviceManager.get(machine.id)
@@ -182,9 +177,15 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
             pythoncom.PumpWaitingMessages()
             time.sleep(0.05)
     finally:
-        try:
-            base.Disconnect()
-        except Exception:
-            pass
+        if base is not None:
+            with zk_sdk_lock:
+                try:
+                    base.RegEvent(machine_number, 0)
+                except Exception:
+                    pass
+                try:
+                    base.Disconnect()
+                except Exception:
+                    pass
         pythoncom.CoUninitialize()
         logging.warning("🔌 RTLog ZKEM déconnecté %s", ip)

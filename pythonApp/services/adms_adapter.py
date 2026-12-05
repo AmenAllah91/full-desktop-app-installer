@@ -52,7 +52,7 @@ class ADMSAdapter(DeviceAdapter):
         # Info device
         self.push_version: str = ""
         self.device_type: str = ""
-        self.last_seen: Optional[str] = None
+        self.last_seen: Optional[float] = None
 
     # ----------------------------------------------------------------
     # Connexion — pas de connexion active, juste un état
@@ -78,7 +78,7 @@ class ADMSAdapter(DeviceAdapter):
         if not self.last_seen:
             return False
         try:
-            last = datetime.fromisoformat(self.last_seen)
+            last = datetime.fromtimestamp(self.last_seen)
             elapsed = (datetime.now() - last).total_seconds()
             return elapsed < 60  # Considéré déconnecté après 60s sans heartbeat
         except Exception:
@@ -94,12 +94,12 @@ class ADMSAdapter(DeviceAdapter):
         self.push_version = push_ver
         self.device_type = device_type
         self.connected = True
-        self.last_seen = datetime.now().isoformat()
+        self.last_seen = time.time()
         logging.info("✅ ADMS handshake: SN=%s, PushVer=%s, IP=%s", sn, push_ver, ip)
 
     def on_heartbeat(self):
         """Appelé à chaque heartbeat (/iclock/getrequest)."""
-        self.last_seen = datetime.now().isoformat()
+        self.last_seen = time.time()
 
     def get_next_command(self) -> Optional[str]:
         """Récupère la prochaine commande à envoyer à l'appareil."""
@@ -161,7 +161,7 @@ class ADMSAdapter(DeviceAdapter):
             self._command_queue.append(cmd)
             self._result_events[cmd_id] = evt
 
-        logging.info("📥 ADMS queue [%s]: %s", self.sn or self.machine.addresseip, cmd)
+        logging.info("ADMS queue [%s], commande %s", self.sn or self.machine.addresseip, cmd_id)
 
         # Attendre le résultat
         if evt.wait(timeout=timeout):
@@ -170,7 +170,7 @@ class ADMSAdapter(DeviceAdapter):
             with self._lock:
                 self._results.pop(cmd_id, None)
                 self._result_events.pop(cmd_id, None)
-            return "Return=0" in result
+            return "Return=0" in result.strip().split("&")
         else:
             logging.warning("⏰ ADMS timeout cmd %s après %ss", cmd_id, timeout)
             with self._lock:
@@ -187,7 +187,20 @@ class ADMSAdapter(DeviceAdapter):
     # DeviceAdapter interface — opérations métier
     # ----------------------------------------------------------------
 
+    @staticmethod
+    def unsupported_attendance_operation(operation, start, end):
+        if operation == "ADD_USER" and (start or end):
+            return "TA Push ne peut pas appliquer les dates de validité d'un accès."
+        if operation in {"AUTHORIZE_USER", "UNAUTHORIZE_USER"}:
+            return "TA Push ne prend pas en charge cette modification des droits d'accès."
+        return None
+
     def add_user(self, pin, name, card, start, end) -> bool:
+        if self.machine.type == "TA_PUSH":
+            if start or end:
+                logging.error("TA Push ne prend pas en charge les dates de validité des accès.")
+                return False
+            return self.add_attendance_user(pin, name, card)
         cid = self._next_id()
         parts = [f"C:{cid}:DATA UPDATE user"]
         parts.append(f"\tPin={pin}")
@@ -202,7 +215,24 @@ class ADMSAdapter(DeviceAdapter):
             parts.append(f"\tEndTime={end}")
         return self._enqueue("".join(parts))
 
+    def add_attendance_user(self, pin, name, card=None) -> bool:
+        if not str(pin).isascii() or not str(pin).isdigit() or len(str(pin)) > 14:
+            return False
+        if not isinstance(name, str) or not name.strip() or not name.isprintable():
+            return False
+        fields = [f"PIN={pin}", f"Name={name}", "Pri=0"]
+        if card:
+            if not str(card).isascii() or not str(card).isdigit():
+                return False
+            fields.append(f"Card={card}")
+        command = "\t".join(fields)
+        return self._enqueue(f"C:{self._next_id()}:DATA UPDATE USERINFO {command}\n")
+
     def delete_user(self, pin, finger_id=None) -> bool:
+        if self.machine.type == "TA_PUSH":
+            if finger_id is not None or not str(pin).isascii() or not str(pin).isdigit():
+                return False
+            return self._enqueue(f"C:{self._next_id()}:DATA DELETE USERINFO PIN={pin}\n")
         cid = self._next_id()
         if finger_id is not None:
             cmd = f"C:{cid}:DATA DELETE biodata\tPin={pin}\tNo={finger_id}\tType=1"
@@ -211,6 +241,8 @@ class ADMSAdapter(DeviceAdapter):
         return self._enqueue(cmd)
 
     def authorize_user(self, pin) -> bool:
+        if self.machine.type == "TA_PUSH":
+            return False
         cid = self._next_id()
         cmd = (
             f"C:{cid}:DATA UPDATE userauthorize"
@@ -219,6 +251,8 @@ class ADMSAdapter(DeviceAdapter):
         return self._enqueue(cmd)
 
     def unauthorize_user(self, pin) -> bool:
+        if self.machine.type == "TA_PUSH":
+            return False
         cid = self._next_id()
         cmd = (
             f"C:{cid}:DATA UPDATE user"

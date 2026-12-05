@@ -52,6 +52,8 @@ class ADMSServer:
 
         # Callback pour les pointages (appelé avec payload dict)
         self.on_attendance: Optional[Callable] = None
+        self._attendance_callbacks = {}
+        self._attendance_lock = threading.RLock()
 
         # Callback pour les query results
         self.on_query_result: Optional[Callable] = None
@@ -73,29 +75,22 @@ class ADMSServer:
 
         logger.info("📋 ADMS adapter enregistré: IP=%s (alias=%s)", ip, adapter.machine.alias)
 
+    def register_attendance_callback(self, adapter, callback):
+        with self._attendance_lock:
+            self._attendance_callbacks[id(adapter)] = callback
+
     def _find_adapter(self, sn: str, ip: str = None) -> Optional["ADMSAdapter"]:
         """Trouve l'adapter par SN, ou par IP si SN pas encore connu."""
-        # D'abord par SN
+        if not sn or sn == "?":
+            return None
         adapter = self._adapters.get(sn)
         if adapter:
-            return adapter
-
-        # Sinon par IP (premier handshake)
-        if ip:
-            adapter = self._ip_adapters.get(ip)
-            if adapter:
-                # Associer le SN pour les prochaines fois
-                adapter.sn = sn
-                self._adapters[sn] = adapter
-                return adapter
-
-        # Fallback: si un seul adapter, c'est probablement lui
-        if len(self._ip_adapters) == 1:
-            adapter = list(self._ip_adapters.values())[0]
+            return adapter if ip is None or adapter.machine.addresseip == ip else None
+        adapter = self._ip_adapters.get(ip)
+        if adapter and adapter.sn in (None, sn):
             adapter.sn = sn
             self._adapters[sn] = adapter
             return adapter
-
         return None
 
     def _setup_routes(self):
@@ -114,6 +109,15 @@ class ADMSServer:
                 adapter = self._find_adapter(sn, remote_ip)
                 if adapter:
                     adapter.on_handshake(sn, push_ver, device_type, remote_ip)
+
+                if adapter and adapter.machine.type == "TA_PUSH":
+                    return Response(
+                        f"GET OPTION FROM: {sn}\n"
+                        "ATTLOGStamp=None\nOPERLOGStamp=None\nATTPHOTOStamp=None\n"
+                        "ErrorDelay=10\nDelay=5\nTransInterval=1\nRealtime=1\n"
+                        "Encrypt=None\nPushOptionsFlag=0\n",
+                        content_type="text/plain; charset=utf-8",
+                    )
 
                 logger.info("✅ HANDSHAKE: SN=%s, PushVer=%s, IP=%s", sn, push_ver, remote_ip)
 
@@ -141,7 +145,7 @@ class ADMSServer:
             table = request.args.get("table", "")
             body = request.data.decode("utf-8", errors="replace")
 
-            adapter = self._find_adapter(sn)
+            adapter = self._find_adapter(sn, request.remote_addr)
             if adapter:
                 adapter.on_heartbeat()
 
@@ -154,7 +158,7 @@ class ADMSServer:
             elif table == "options":
                 logger.info("⚙️ OPTIONS [%s]: %s", sn, body[:300])
             else:
-                logger.info("📦 DATA [%s] table=%s: %s", sn, table, body[:200])
+                logger.info("ADMS upload [%s] table=%s, %d octets", sn, table, len(request.data))
 
             return Response("OK", status=200, content_type="text/plain")
 
@@ -170,12 +174,12 @@ class ADMSServer:
         @app.route("/iclock/getrequest", methods=["GET"])
         def getrequest():
             sn = request.args.get("SN", "?")
-            adapter = self._find_adapter(sn)
+            adapter = self._find_adapter(sn, request.remote_addr)
             if adapter:
                 adapter.on_heartbeat()
                 cmd = adapter.get_next_command()
                 if cmd:
-                    logger.info("📤 CMD → %s: %s", sn, cmd)
+                    logger.info("Commande ADMS envoyée à %s", sn)
                     return Response(cmd, status=200, content_type="text/plain")
 
             return Response("OK", status=200, content_type="text/plain")
@@ -186,7 +190,7 @@ class ADMSServer:
             body = request.data.decode("utf-8", errors="replace")
             logger.info("📨 CMD RESULT [%s]: %s", sn, body[:300])
 
-            adapter = self._find_adapter(sn)
+            adapter = self._find_adapter(sn, request.remote_addr)
             if adapter:
                 adapter.on_command_result(body)
 
@@ -216,7 +220,7 @@ class ADMSServer:
         @app.route("/iclock/ping", methods=["GET"])
         def ping():
             sn = request.args.get("SN", "?")
-            adapter = self._find_adapter(sn)
+            adapter = self._find_adapter(sn, request.remote_addr)
             if adapter:
                 adapter.on_heartbeat()
             return Response("OK", status=200, content_type="text/plain")
@@ -240,16 +244,26 @@ class ADMSServer:
                 record["pin"], record["datetime"], record["status"]
             )
 
-            if self.on_attendance:
+            adapter = self._find_adapter(sn)
+            with self._attendance_lock:
+                callback = self._attendance_callbacks.get(id(adapter)) if adapter else None
+                has_device_callbacks = bool(self._attendance_callbacks)
+            # L'ancien callback reste disponible pour le monitor v2, mais ne doit
+            # jamais recevoir un événement destiné à un appareil non identifié.
+            if callback is None and not has_device_callbacks:
+                callback = self.on_attendance
+            if callback:
                 try:
-                    self.on_attendance(sn, record)
+                    callback(sn, record)
                 except Exception as e:
                     logger.error("Callback attendance error: %s", e)
+            else:
+                logger.warning("Pointage ADMS sans moniteur identifié pour SN=%s", sn)
 
     def _handle_operlog(self, sn: str, body: str):
         for line in body.strip().split("\n"):
             if line.strip():
-                logger.info("📝 OPERLOG [%s]: %s", sn, line.strip()[:200])
+                logger.debug("Enregistrement OPERLOG reçu de %s", sn)
 
     # ----------------------------------------------------------------
     # Lifecycle

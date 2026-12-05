@@ -2,22 +2,21 @@
 # adapters/zkem_adapter.py
 import base64
 import logging
-import ctypes
 import os
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Union
 from win32com.client import VARIANT
 
 
 import pythoncom
-import pywintypes
 import win32com.client
 
 from services.adapters import DeviceAdapter
+from services.common import zk_sdk_lock, tcp_reachable
+from services.zkem_errors import zkem_last_error
 
 
 class ZkemAdapter(DeviceAdapter):
@@ -39,88 +38,124 @@ class ZkemAdapter(DeviceAdapter):
     # ------------------------------------------------------------
 
     def connect(self, max_attempts: int = 3) -> bool:
-        # Appliquer le comKey (communication password) si défini sur la machine
-        com_key = getattr(self.machine, 'comKey', 0) or 0
-        if com_key:
-            try:
-                self.zk.SetCommPassword(com_key)
-                logging.info("🔑 ComKey appliqué pour %s", self.ip)
-            except Exception as e:
-                logging.warning("⚠️ SetCommPassword failed for %s: %s", self.ip, e)
+        with zk_sdk_lock:
+            # Appliquer le comKey (communication password) si défini sur la machine
+            com_key = getattr(self.machine, 'comKey', 0) or 0
+            if com_key:
+                try:
+                    self.zk.SetCommPassword(com_key)
+                    logging.info("🔑 ComKey appliqué pour %s", self.ip)
+                except Exception as e:
+                    logging.warning("⚠️ SetCommPassword failed for %s: %s", self.ip, e)
 
-        if self.com_key:
-            try:
-                self.zk.SetCommPassword(int(self.com_key))
-            except Exception as ex:
-                logging.warning("⚠️ SetCommPassword impossible pour %s : %s", self.ip, ex)
+            if self.com_key:
+                try:
+                    self.zk.SetCommPassword(int(self.com_key))
+                except Exception as ex:
+                    logging.warning("⚠️ SetCommPassword impossible pour %s : %s", self.ip, ex)
 
-        for n in range(1, max_attempts + 1):
-            try:
-                if self.zk.Connect_Net(self.ip, self.port):
-                    self.connected = True
-                    logging.info("✅ ZKEM connecté %s", self.ip)
-                    return True
-            except Exception as e:
-                logging.warning("⚠️ Connect_Net exception %s:%s : %s", self.ip, self.port, e)
+            for n in range(1, max_attempts + 1):
+                try:
+                    if self.zk.Connect_Net(self.ip, self.port):
+                        self.connected = True
+                        self.last_error = ""
+                        logging.info("✅ ZKEM connecté %s", self.ip)
+                        return True
+                except Exception as e:
+                    logging.warning("⚠️ Connect_Net exception %s:%s : %s", self.ip, self.port, e)
 
-            self.connected = False
-            try:
-                self.zk.Disconnect()
-            except Exception:
-                pass
+                self.connected = False
+                err_code = zkem_last_error(self.zk)
+                self.last_error = f"Connect_Net {self.ip}:{self.port} : code SDK {err_code}"
+                try:
+                    self.zk.Disconnect()
+                except Exception:
+                    pass
 
-            err_code = zkem_last_error(self.zk)
-            logging.warning("ZKEM retry %s/%s (%s:%s) err=%s",
-                            n, max_attempts, self.ip, self.port, err_code)
-            time.sleep(0.5)
+                logging.warning("ZKEM retry %s/%s (%s:%s) err=%s",
+                                n, max_attempts, self.ip, self.port, err_code)
+                time.sleep(0.5)
 
-        return False
+            return False
 
     def disconnect(self):
-        if self.connected:
-            self.zk.Disconnect()
-            self.connected = False
-            logging.info("🔌 ZKEM déconnecté %s", self.ip)
+        with zk_sdk_lock:
+            if self.connected:
+                self.zk.Disconnect()
+                self.connected = False
+                logging.info("🔌 ZKEM déconnecté %s", self.ip)
 
     def _ensure_conn(fn):
         def wrapper(self, *a, **kw):
-            if not self.connected:
-                self.connect()
-            return fn(self, *a, **kw)
+            # Sonde TCP AVANT de prendre le verrou. Une machine éteinte est un
+            # cas normal en salle : sans ce filtre, Connect_Net partirait sur
+            # ses 3 tentatives (timeout SDK) en retenant zk_sdk_lock, gelant les
+            # monitors de toutes les autres machines pour une seule absente.
+            if not tcp_reachable(self.ip, self.port):
+                raise ConnectionError(
+                    f"ZKEM {self.ip}:{self.port} injoignable (TCP)"
+                )
+
+            with zk_sdk_lock:
+                if not self.connect():
+                    raise ConnectionError(self.last_error)
+                return fn(self, *a, **kw)
 
         return wrapper
 
     @_ensure_conn
-    def add_user(self, pin, name ,card_no, start_time, end_time) -> bool:
-        """Ajout + règle de validité"""
-        self.zk.EnableDevice(self.mn, False)
-        if card_no:
-            self.zk.SetStrCardNumber(str(card_no))
-            # user privileges 0 : user normal , 1 : enroller , 2 : admin , 3 : superadmin
-        ok = self.zk.SSR_SetUserInfo(self.mn, pin, name, "", 0, True)
-        if not ok:
-            logging.error("SSR_SetUserInfo KO (pin=%s) err=%s",
-                          pin, zkem_last_error(self.zk))
-            self.connected = False
-            try:
-                self.zk.Disconnect()
-            except Exception:
-                pass
-            self.zk.EnableDevice(self.mn, True)
+    def add_user(self, pin, name, card_no, start_time, end_time) -> bool:
+        """Programme un accès daté avant d'activer la fiche utilisateur."""
+        try:
+            start = datetime.strptime(start_time, "%Y%m%d")
+            end = datetime.strptime(end_time, "%Y%m%d")
+            if end < start:
+                raise ValueError("la date de fin précède la date de début")
+        except (TypeError, ValueError) as exc:
+            logging.error("Dates de validité invalides pour le PIN %s : %s", pin, exc)
+            return False
+
+        pin = str(pin)
+        if not self.zk.EnableDevice(self.mn, False):
+            logging.error("EnableDevice(False) a échoué, code SDK %s", zkem_last_error(self.zk))
             return False
 
         try:
-            s = datetime.strptime(start_time, "%Y%m%d").strftime("%Y-%m-%d 00:00:00")
-            e = datetime.strptime(end_time, "%Y%m%d").strftime("%Y-%m-%d 23:59:59")
-            ok = self.zk.SetUserValidDate(self.mn, int(pin), 1, 1, s, e)
-            if not ok:
-                logging.error("SetUserValidDate KO (pin=%s)", pin)
-        except Exception as ex:
-            logging.exception("Date format err: %s", ex)
-            ok = False
+            if card_no and not self.zk.SetStrCardNumber(str(card_no)):
+                logging.error("SetStrCardNumber a échoué pour le PIN %s, code SDK %s",
+                              pin, zkem_last_error(self.zk))
+                return False
 
-        self.zk.EnableDevice(self.mn, True)
-        return ok
+            if not self.zk.SSR_SetUserInfo(self.mn, pin, name, "", 0, False):
+                logging.error("SSR_SetUserInfo a échoué pour le PIN %s, code SDK %s",
+                              pin, zkem_last_error(self.zk))
+                return False
+
+            if not self.zk.SetUserValidDate(
+                self.mn, pin, 1, 1,
+                start.strftime("%Y-%m-%d 00:00:00"),
+                end.strftime("%Y-%m-%d 23:59:59"),
+            ):
+                logging.error("SetUserValidDate a échoué pour le PIN %s, code SDK %s",
+                              pin, zkem_last_error(self.zk))
+                return False
+
+            if not self.zk.RefreshData(self.mn):
+                logging.error("RefreshData a échoué pour le PIN %s, code SDK %s",
+                              pin, zkem_last_error(self.zk))
+                return False
+
+            if not self.zk.SSR_EnableUser(self.mn, pin, True):
+                logging.error("SSR_EnableUser a échoué pour le PIN %s, code SDK %s",
+                              pin, zkem_last_error(self.zk))
+                return False
+        finally:
+            if not self.zk.EnableDevice(self.mn, True):
+                raise RuntimeError(
+                    f"Réactivation de la borne impossible, code SDK {zkem_last_error(self.zk)}"
+                )
+
+        return True
 
     @_ensure_conn  # réutilise le décorateur existant
     def upload_user_photo(self, pin: str, photo_path: str) -> bool:
@@ -486,7 +521,6 @@ class ZkemAdapter(DeviceAdapter):
             delay = int(max(1, duration_seconds) * 10)  # doc : Delay/10 = secondes
             ok = self.zk.ACUnlock(self.mn, delay)
             if not ok:
-                from MonitorZkem import zkem_last_error  # si besoin
                 err = zkem_last_error(self.zk)
                 logging.error("❌ ACUnlock KO %s err=%s", self.ip, err)
                 return False
@@ -497,17 +531,3 @@ class ZkemAdapter(DeviceAdapter):
         except Exception as exc:
             logging.exception("❌ Exception ACUnlock sur %s : %s", self.ip, exc)
             return False
-
-def zkem_last_error(zk) -> Union[int, str]:
-    """
-    Lecture robuste du code d'erreur, toutes versions SDK.
-    """
-    try:                                    # firmware récent
-        return int(zk.GetLastError())
-    except (TypeError, pywintypes.com_error):
-        err = ctypes.c_long()
-        try:                                # firmware ancien
-            zk.GetLastError(err)
-            return err.value
-        except Exception:
-            return "?"

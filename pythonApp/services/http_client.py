@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import requests
+from datetime import datetime
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -21,22 +22,42 @@ def _headers() -> dict:
     return headers
 
 
+def _event_datetime(value):
+    """Conserve l'heure de la machine et ajoute le fuseau du poste pour Spring."""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+        return parsed.isoformat(timespec="seconds")
+    except ValueError:
+        return value
+
+
 def send_pointage(pointage_data: dict, machine_id) -> bool:
     try:
+        raw_reason = pointage_data.get("deny_reason")
+        reason = raw_reason.strip().upper() if isinstance(raw_reason, str) else ""
+        if pointage_data.get("is_access_valid") is not False or reason not in {
+            "VALIDITE_EXPIREE", "HORS_CRENEAU", "REFUS_POINTEUSE"
+        }:
+            reason = ""
         payload = {
-            "date": pointage_data.get("access_date_time"),
+            "date": _event_datetime(pointage_data.get("access_date_time")),
             "mode": pointage_data.get("machine_type", ""),
             "type": "acces",
             "statut": pointage_data.get("is_access_valid", True),
             "idAdherent": pointage_data.get("pin", 0),
             "etat": "valid" if pointage_data.get("is_access_valid", True) else "refused",
-            "remarques": "",
+            "remarques": reason,
             "porte": pointage_data.get("porte_type", "ENTREE"),
         }
         resp = _session.post(
             f"{SPRING_BOOT_BASE}/api/pointages?machineId={machine_id}",
             json=payload,
             headers=_headers(),
+            timeout=(2, 5),
         )
         resp.raise_for_status()
         logger.debug("Pointage envoyé à Spring Boot: %s", pointage_data.get("access_date_time"))
