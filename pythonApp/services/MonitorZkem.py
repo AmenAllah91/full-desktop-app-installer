@@ -81,9 +81,18 @@ class ZkemEvents:
 def monitor_zkem(machine: AccessMachine, ip: str, port: int,
                  machine_number: int = 1, stop_evt=None,
                  tenant: str = "empire", gym_branch_id: str = "0"):
+    while _monitor_zkem_session(machine, ip, port, machine_number, stop_evt, tenant, gym_branch_id):
+        if stop_evt is not None and stop_evt.is_set():
+            break
+
+
+def _monitor_zkem_session(machine: AccessMachine, ip: str, port: int,
+                          machine_number: int, stop_evt, tenant: str, gym_branch_id: str) -> bool:
     pythoncom.CoInitialize()
     base = None
+    events_instance = None
     registered = False
+    reconnect = False
     monitor_error = ""
     from services.DeviceMAnager import DeviceManager
     ctx = None
@@ -98,12 +107,17 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
         if not tcp_reachable(ip, port):
             monitor_error = "Machine injoignable (TCP)"
             logging.warning("ZKEM %s:%s injoignable (TCP)", ip, port)
-            return
+            return False
+
+        class Events(ZkemEvents):
+            def __init__(self):
+                super().__init__(machine, ip, tenant, gym_branch_id)
 
         # Toute la mise en place touche le SDK : elle doit être sérialisée avec
         # les opérations venant des threads Flask, sous peine de violation
         # d'accès dans la DLL (voir zk_sdk_lock).
         with zk_sdk_lock:
+            generation = ctx.adapter.command_session_generation if ctx else 0
             try:
                 base = win32com.client.gencache.EnsureDispatch("zkemkeeper.ZKEM")
             except Exception as ex:
@@ -127,29 +141,19 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
             connected = base.Connect_Net(ip, port)
             if not connected:
                 err = zkem_last_error(base)
+                monitor_error = f"Connect_Net : code SDK {err}"
+                logging.error("ZKEM connect KO %s:%s err=%s", ip, port, err)
+                return False
 
-        if not connected:
-            monitor_error = f"Connect_Net : code SDK {err}"
-            logging.error("ZKEM connect KO %s:%s err=%s", ip, port, err)
-            return
-
-        def _build_event_class(m, ip_addr, tenant, gym_branch_id):
-            class _Events(ZkemEvents):
-                def __init__(self):
-                    super().__init__(m, ip_addr, tenant, gym_branch_id)
-            return _Events
-
-        EventCls = _build_event_class(machine, ip, tenant, gym_branch_id)
-        # WithEvents crée le récepteur COM : le conserver pendant toute la surveillance.
-        with zk_sdk_lock:
-            events_instance = win32com.client.WithEvents(base, EventCls)
+            # Garder le récepteur COM en vie pendant toute la session.
+            events_instance = win32com.client.WithEvents(base, Events)
 
             EVENT_MASK = 0xFFFF
             registered = bool(base.RegEvent(machine_number, EVENT_MASK))
             if not registered:
                 monitor_error = f"RegEvent : code SDK {zkem_last_error(base)}"
                 logging.error("%s (%s)", monitor_error, ip)
-                return
+                return False
 
         logging.info("RTLog ZKEM connecté %s:%s", ip, port)
         if ctx:
@@ -166,8 +170,13 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
 
         last_tcp_check = last_renewal = time.monotonic()
         while stop_evt is None or not stop_evt.is_set():
-            if ctx and getattr(ctx, "zkem_restart_requested", False):
-                break
+            if ctx:
+                command_finished = generation != ctx.adapter.command_session_generation
+                if command_finished or ctx.zkem_restart_requested:
+                    reconnect = True
+                    if command_finished:
+                        logging.info("Réabonnement RTLog ZKEM après une commande (%s)", ip)
+                    break
             now = time.monotonic()
             if now - last_tcp_check >= 10:
                 last_tcp_check = now
@@ -199,16 +208,25 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
                         base.RegEvent(machine_number, 0)
                     except Exception:
                         pass
+                if events_instance is not None:
+                    try:
+                        events_instance.close()
+                    except Exception:
+                        logging.exception("Libération du récepteur COM ZKEM impossible (%s)", ip)
                 try:
                     base.Disconnect()
                 except Exception:
                     pass
+                events_instance = None
+                base = None
         pythoncom.CoUninitialize()
-        if ctx:
+        if ctx and not reconnect:
             adapter = ctx.adapter
             adapter.monitor_connected = False
             adapter.monitor_error = monitor_error
             if not getattr(adapter, "offline_since", None):
                 adapter.offline_since = time.time()
             send_machine_status(machine, adapter)
-        logging.warning("🔌 RTLog ZKEM déconnecté %s", ip)
+        if not reconnect:
+            logging.warning("🔌 RTLog ZKEM déconnecté %s", ip)
+    return reconnect

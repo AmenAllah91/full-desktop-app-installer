@@ -5,6 +5,7 @@ import sys
 import types
 import weakref
 from datetime import datetime
+from threading import Event
 from unittest.mock import Mock, patch
 
 from services.http_client import send_pointage, _event_datetime
@@ -32,19 +33,31 @@ class PointageLocalTest(unittest.TestCase):
         self.assertEqual(zkem_last_error(SansArgument()), 17)
         self.assertEqual(zkem_last_error(ParReference()), 9)
 
-    def test_le_recepteur_zkem_reste_vivant_jusqua_la_fin_du_monitor(self):
+    def test_le_monitor_zkem_recoit_le_pointage_apres_une_creation_utilisateur(self):
         refs = []
-        class Handler:
-            pass
+        appels = []
         class Device:
-            def Connect_Net(self, ip, port): return True
+            def Connect_Net(self, ip, port):
+                appels.append("monitor_connected")
+                return True
+
             def RegEvent(self, numero, mask):
                 if mask:
-                    self.handler_present = refs[0]() is not None
+                    self.handler_present = refs[-1]() is not None
                 return True
-            def Disconnect(self): pass
+
+            def Disconnect(self):
+                appels.append("monitor_disconnected")
+
         appareil = Device()
-        def with_events(_base, _classe):
+        sdk_commande = Mock()
+        sdk_commande.Disconnect.side_effect = lambda: appels.append("command_disconnected")
+
+        def with_events(_base, classe):
+            class Handler(classe):
+                def close(self):
+                    appels.append("receiver_closed")
+
             handler = Handler()
             refs.append(weakref.ref(handler))
             return handler
@@ -52,29 +65,70 @@ class PointageLocalTest(unittest.TestCase):
         win32com.client = types.ModuleType("win32com.client")
         win32com.client.gencache = types.SimpleNamespace(EnsureDispatch=lambda _name: appareil)
         win32com.client.WithEvents = with_events
+        win32com.client.Dispatch = Mock(return_value=sdk_commande)
+        win32com.client.VARIANT = Mock()
         pythoncom = types.ModuleType("pythoncom")
         pythoncom.CoInitialize = lambda: None
         pythoncom.CoUninitialize = lambda: None
         pywintypes = types.ModuleType("pywintypes")
         pywintypes.com_error = type("ComError", (Exception,), {})
-        machine_monitor = types.ModuleType("services.MachineMonitor"); machine_monitor.make_rt_json = Mock()
+        machine_monitor = types.ModuleType("services.MachineMonitor")
+        machine_monitor.make_rt_json = lambda **data: json.dumps(data)
         websocket_module = types.ModuleType("services.websocket")
         websocket_module.send_pointage = Mock(); websocket_module.send_machine_status = Mock()
         device_manager = types.ModuleType("services.DeviceMAnager")
         device_manager.DeviceManager = types.SimpleNamespace(get=Mock(return_value=None))
+        class DeviceAdapter:
+            def __init__(self, machine):
+                self.machine = machine
+                self.event_count = 0
+
+        adapters = types.ModuleType("services.adapters")
+        adapters.DeviceAdapter = DeviceAdapter
         stubs = {"pythoncom": pythoncom, "win32com": win32com, "win32com.client": win32com.client,
                  "pywintypes": pywintypes, "services.MachineMonitor": machine_monitor,
-                 "services.websocket": websocket_module, "services.DeviceMAnager": device_manager}
+                 "services.websocket": websocket_module, "services.DeviceMAnager": device_manager,
+                 "services.adapters": adapters}
         with patch.dict(sys.modules, stubs):
             sys.modules.pop("services.MonitorZkem", None)
+            sys.modules.pop("services.zkem_adapter", None)
             try:
                 module = importlib.import_module("services.MonitorZkem")
-                machine = types.SimpleNamespace(id=17, comKey=None)
-                with patch.object(module, "tcp_reachable", return_value=True), self.assertLogs(level="WARNING"):
-                    module.monitor_zkem(machine, "127.0.0.1", 4370, stop_evt=types.SimpleNamespace(is_set=lambda: True))
-                self.assertTrue(appareil.handler_present)
+                adapter_module = importlib.import_module("services.zkem_adapter")
+                machine = types.SimpleNamespace(id=17, comKey=None, addresseip="127.0.0.1",
+                                                port=4370, porte_type="ENTREE")
+                adapter = adapter_module.ZkemAdapter(machine)
+                device_manager.DeviceManager.get.return_value = types.SimpleNamespace(adapter=adapter)
+                stop = Event()
+
+                def pump():
+                    self.assertTrue(appareil.handler_present)
+                    if len(refs) == 1:
+                        self.assertTrue(adapter.add_user("42", "Membre test", "123", "20261121", "20261221"))
+                        self.assertTrue(adapter.authorize_user("42"))
+                        self.assertFalse(adapter.connected)
+                    else:
+                        refs[-1]().OnAttTransactionEx("42", 0, 0, 0, 2026, 11, 21, 10, 0, 0, 0)
+                        stop.set()
+
+                pythoncom.PumpWaitingMessages = pump
+                with (patch.object(module, "tcp_reachable", return_value=True),
+                      patch.object(adapter_module, "tcp_reachable", return_value=True),
+                      patch.object(module, "send_pointage_http", return_value=True),
+                      self.assertLogs(level="INFO")):
+                    module.monitor_zkem(machine, machine.addresseip, machine.port, stop_evt=stop, gym_branch_id="3")
+
+                self.assertEqual(appels, [
+                    "monitor_connected", "command_disconnected", "receiver_closed", "monitor_disconnected",
+                    "monitor_connected", "receiver_closed", "monitor_disconnected",
+                ])
+                websocket_module.send_pointage.assert_called_once()
+                self.assertEqual(websocket_module.send_pointage.call_args.args[0]["pin"], 42)
+                self.assertEqual(adapter.event_count, 1)
+                sdk_commande.Connect_Net.assert_called_once_with(machine.addresseip, machine.port)
             finally:
                 sys.modules.pop("services.MonitorZkem", None)
+                sys.modules.pop("services.zkem_adapter", None)
 
     def test_evenement_zkem_est_envoye_au_backend_et_a_la_salle_reelle(self):
         machine_monitor = types.ModuleType("services.MachineMonitor")

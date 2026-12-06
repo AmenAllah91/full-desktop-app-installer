@@ -80,7 +80,10 @@ async def _ws_handler(ws: WebSocketServerProtocol):
 
             action = data.get("action")
 
-            if action == "authenticate":
+            if action == "ping":
+                await ws.send('{"type":"pong"}')
+
+            elif action == "authenticate":
                 token = data.get("access_token", "")
                 logger.info("[WebSocket] Authentification reçue (token length=%s)", len(token))
                 authenticated = True
@@ -113,9 +116,27 @@ async def _ws_handler(ws: WebSocketServerProtocol):
 
 
 async def _ws_broadcast(payload: dict):
-    if _ws_clients:
-        msg = json.dumps(payload, ensure_ascii=False)
-        await asyncio.gather(*(ws.send(msg) for ws in _ws_clients.copy()), return_exceptions=True)
+    clients = tuple(_ws_clients)
+    if not clients:
+        if payload.get("type") == "pointage":
+            logger.info("[WebSocket] Aucun client connecté pour le pointage de la salle %s",
+                        payload.get("gymBranchId"))
+        return
+
+    msg = json.dumps(payload, ensure_ascii=False)
+    results = await asyncio.gather(*(ws.send(msg) for ws in clients), return_exceptions=True)
+    delivered = 0
+    for ws, result in zip(clients, results):
+        if isinstance(result, websockets.exceptions.ConnectionClosed):
+            _ws_clients.discard(ws)
+        elif isinstance(result, BaseException):
+            logger.warning("[WebSocket] Erreur d'envoi au client : %s", result)
+        else:
+            delivered += 1
+
+    if payload.get("type") == "pointage":
+        logger.info("[WebSocket] Pointage salle %s envoyé à %s/%s clients",
+                    payload.get("gymBranchId"), delivered, len(clients))
 
 
 def _ws_thread():
@@ -167,7 +188,6 @@ def send_pointage(pointage_data: Dict[str, Any], gym_branch_id: str):
         "data": pointage_data,
         "timestamp": time.time()
     }
-    logger.info("[WebSocket] Broadcasting pointage for gym %s", gym_branch_id)
     broadcast_ws(payload)
 
 

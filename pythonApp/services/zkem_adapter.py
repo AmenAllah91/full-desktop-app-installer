@@ -32,6 +32,7 @@ class ZkemAdapter(DeviceAdapter):
         self.mn = 1  # n° machine interne
         self.zk = win32com.client.Dispatch("zkemkeeper.ZKEM")
         self.connected = False  # indicateur interne
+        self.command_session_generation = 0
 
     # ------------------------------------------------------------
     # Connexion / déconnexion
@@ -81,8 +82,10 @@ class ZkemAdapter(DeviceAdapter):
     def disconnect(self):
         with zk_sdk_lock:
             if self.connected:
-                self.zk.Disconnect()
-                self.connected = False
+                try:
+                    self.zk.Disconnect()
+                finally:
+                    self.connected = False
                 logging.info("🔌 ZKEM déconnecté %s", self.ip)
 
     def _ensure_conn(fn):
@@ -97,9 +100,18 @@ class ZkemAdapter(DeviceAdapter):
                 )
 
             with zk_sdk_lock:
-                if not self.connect():
-                    raise ConnectionError(self.last_error)
-                return fn(self, *a, **kw)
+                try:
+                    if not self.connect():
+                        raise ConnectionError(self.last_error)
+                    return fn(self, *a, **kw)
+                finally:
+                    try:
+                        self.disconnect()
+                    except Exception:
+                        logging.exception("Fermeture de la session de commande ZKEM impossible (%s)", self.ip)
+                    # Une session de commande peut invalider l'abonnement RT
+                    # même si le port de la borne reste joignable.
+                    self.command_session_generation += 1
 
         return wrapper
 
@@ -381,9 +393,8 @@ class ZkemAdapter(DeviceAdapter):
         """Supprime l'utilisateur (empreintes incluses)"""
         return self.zk.SSR_DeleteEnrollData(self.mn, pin, 1)
 
-    @_ensure_conn
     def authorize_user(self, pin) -> bool:
-        """Pas d'équivalent précis dans zkemkeeper ; toujours True."""
+        """L'activation est déjà effectuée par add_user."""
         return True
 
     @_ensure_conn
