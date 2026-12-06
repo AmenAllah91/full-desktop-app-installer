@@ -45,19 +45,24 @@ class ZkemEvents:
                            Y, M, D, h, m, s, workcode):
         self.last_event_time = time.time()
         ts = datetime(Y, M, D, h, m, s).strftime("%Y-%m-%d %H:%M:%S")
+        # AttState représente entrée/sortie, IsInvalid représente le refus.
+        refused = bool(is_invalid)
         payload = make_rt_json(
             machine_id = self.m.id,
             ip = self.ip,
             mtype = "STANDALONE_NEW_FIRMWARE",
             pin = int(enroll),
-            state_code = int(state),
+            state_code=int(refused),
             dt = ts,
             door_id = 1,
             card_no = None,
             gym_branch_id = self.gym_branch_id,
             porte_type=self.m.porte_type or ""
         )
-        diffuser_pointage(json.loads(payload), self.gym_branch_id, self.m.id,
+        pointage = json.loads(payload)
+        if refused:
+            pointage["deny_reason"] = "REFUS_POINTEUSE"
+        diffuser_pointage(pointage, self.gym_branch_id, self.m.id,
                            send_pointage, send_pointage_http)
 
         try:
@@ -78,12 +83,21 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
                  tenant: str = "empire", gym_branch_id: str = "0"):
     pythoncom.CoInitialize()
     base = None
+    registered = False
+    monitor_error = ""
+    from services.DeviceMAnager import DeviceManager
+    ctx = None
     try:
+        ctx = DeviceManager.get(machine.id)
+        if ctx:
+            ctx.zkem_restart_requested = False
+
         # Machine éteinte : on sort tout de suite, sans jamais prendre le verrou
         # SDK. Le watchdog relancera ce thread avec un backoff croissant, et le
         # reste du parc continue de fonctionner normalement pendant ce temps.
         if not tcp_reachable(ip, port):
-            logging.warning("⚠️ ZKEM %s:%s injoignable (TCP), thread non démarré", ip, port)
+            monitor_error = "Machine injoignable (TCP)"
+            logging.warning("ZKEM %s:%s injoignable (TCP)", ip, port)
             return
 
         # Toute la mise en place touche le SDK : elle doit être sérialisée avec
@@ -115,6 +129,7 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
                 err = zkem_last_error(base)
 
         if not connected:
+            monitor_error = f"Connect_Net : code SDK {err}"
             logging.error("ZKEM connect KO %s:%s err=%s", ip, port, err)
             return
 
@@ -130,62 +145,70 @@ def monitor_zkem(machine: AccessMachine, ip: str, port: int,
             events_instance = win32com.client.WithEvents(base, EventCls)
 
             EVENT_MASK = 0xFFFF
-            if not base.RegEvent(machine_number, EVENT_MASK):
-                err = zkem_last_error(base)
-                logging.error("RegEvent KO %s err=%s", ip, err)
-                base.Disconnect()
+            registered = bool(base.RegEvent(machine_number, EVENT_MASK))
+            if not registered:
+                monitor_error = f"RegEvent : code SDK {zkem_last_error(base)}"
+                logging.error("%s (%s)", monitor_error, ip)
                 return
 
-            logging.info("🟢 RTLog ZKEM connecté %s:%s", ip, port)
-        try:
-            from services.DeviceMAnager import DeviceManager
-            ctx = DeviceManager.get(machine.id)
-            if ctx:
-                ctx.adapter.connected = True
-                ctx.adapter.last_seen = time.time()
-                ctx.adapter.online_since = time.time()
-                ctx.adapter.offline_since = None
-                ctx.adapter.last_error = ""
-                send_machine_status(machine, ctx.adapter)
-        except Exception:
-            pass
-
-        _zk_check_interval = 10
-        _zk_last_check = time.time()
-
-        while stop_evt is None or not stop_evt.is_set():
+        logging.info("RTLog ZKEM connecté %s:%s", ip, port)
+        if ctx:
             now = time.time()
-            if now - _zk_last_check >= _zk_check_interval:
-                _zk_last_check = now
-                try:
-                    sock = socket.create_connection((ip, port), timeout=2)
-                    sock.close()
-                except (OSError, socket.timeout):
-                    logging.warning("⚠️ ZKEM %s:%s injoignable, arrêt du thread (watchdog relancera)", ip, port)
-                    try:
-                        from services.DeviceMAnager import DeviceManager
-                        ctx = DeviceManager.get(machine.id)
-                        if ctx:
-                            ctx.adapter.connected = False
-                            ctx.adapter.offline_since = time.time()
-                            ctx.adapter.last_error = "Machine injoignable (TCP)"
-                            send_machine_status(machine, ctx.adapter)
-                    except Exception:
-                        pass
+            adapter = ctx.adapter
+            if getattr(adapter, "offline_since", None):
+                adapter.reconnect_count = getattr(adapter, "reconnect_count", 0) + 1
+            adapter.monitor_connected = True
+            adapter.monitor_error = ""
+            adapter.last_seen = now
+            adapter.online_since = now
+            adapter.offline_since = None
+            send_machine_status(machine, adapter)
+
+        last_tcp_check = last_renewal = time.monotonic()
+        while stop_evt is None or not stop_evt.is_set():
+            if ctx and getattr(ctx, "zkem_restart_requested", False):
+                break
+            now = time.monotonic()
+            if now - last_tcp_check >= 10:
+                last_tcp_check = now
+                if not tcp_reachable(ip, port, timeout=2):
+                    monitor_error = "Machine injoignable (TCP)"
                     break
+
+            if now - last_renewal >= 300:
+                last_renewal = now
+                with zk_sdk_lock:
+                    renewed = base.RegEvent(machine_number, EVENT_MASK)
+                    if not renewed:
+                        monitor_error = f"Renouvellement RegEvent : code SDK {zkem_last_error(base)}"
+                if not renewed:
+                    break
+                if ctx:
+                    ctx.adapter.last_seen = time.time()
 
             pythoncom.PumpWaitingMessages()
             time.sleep(0.05)
+    except Exception as exc:
+        monitor_error = str(exc)
+        logging.exception("Échec du moniteur ZKEM %s", ip)
     finally:
         if base is not None:
             with zk_sdk_lock:
-                try:
-                    base.RegEvent(machine_number, 0)
-                except Exception:
-                    pass
+                if registered:
+                    try:
+                        base.RegEvent(machine_number, 0)
+                    except Exception:
+                        pass
                 try:
                     base.Disconnect()
                 except Exception:
                     pass
         pythoncom.CoUninitialize()
+        if ctx:
+            adapter = ctx.adapter
+            adapter.monitor_connected = False
+            adapter.monitor_error = monitor_error
+            if not getattr(adapter, "offline_since", None):
+                adapter.offline_since = time.time()
+            send_machine_status(machine, adapter)
         logging.warning("🔌 RTLog ZKEM déconnecté %s", ip)

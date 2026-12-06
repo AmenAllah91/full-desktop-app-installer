@@ -1,11 +1,9 @@
 import asyncio
-import socket
 import threading
 import time
 import logging
 import json
 from datetime import datetime
-logger = logging.getLogger(__name__)
 from urllib.parse import parse_qs
 from typing import Dict, Any, Optional, Set
 
@@ -17,6 +15,7 @@ logger = logging.getLogger(__name__)
 _ws_loop = None
 _ws_clients: Set[WebSocketServerProtocol] = set()
 _ws_server_ready = threading.Event()
+_machine_status_snapshot = tuple
 
 
 def _ws_headers(headers_or_request):
@@ -64,7 +63,7 @@ async def _ws_handler(ws: WebSocketServerProtocol):
     authenticated = False
     gym_branch_id = None
 
-    ws_path = getattr(ws, "path", getattr(ws.request, "path", ""))
+    ws_path = getattr(ws, "path", None) or getattr(getattr(ws, "request", None), "path", "")
     query = parse_qs(ws_path.split("?", 1)[1]) if "?" in ws_path else {}
     token_from_url = query.get("access_token", [None])[0]
     if token_from_url:
@@ -95,13 +94,11 @@ async def _ws_handler(ws: WebSocketServerProtocol):
                 if gb:
                     gym_branch_id = gb
 
-                if ch == "mahcinestatus":
-                    try:
-                        import main as _main
-                        for ctx in _main.get_all_device_contexts():
-                            send_machine_status(ctx.machine, ctx.adapter, _main.app_version)
-                    except Exception as e:
-                        logger.warning("[WebSocket] Could not send initial machine statuses: %s", e)
+                if ch in {"machine_status", "mahcinestatus"}:
+                    for status in _machine_status_snapshot():
+                        await ws.send(json.dumps({
+                            "type": "machine_status_changed", "data": status
+                        }, ensure_ascii=False))
 
             else:
                 logger.info("[WebSocket] Message non géré: %s", data)
@@ -144,7 +141,9 @@ def _ws_thread():
     _ws_loop.run_forever()
 
 
-def start_ws_server():
+def start_ws_server(machine_status_snapshot=tuple):
+    global _machine_status_snapshot
+    _machine_status_snapshot = machine_status_snapshot
     t = threading.Thread(target=_ws_thread, daemon=True, name="WebSocketThread")
     t.start()
 
@@ -212,45 +211,42 @@ def _ts_value(val) -> Optional[int]:
     return None
 
 
-def _check_tcp(ip: str, port: int, timeout: float = 2.0) -> bool:
-    """Vérifie si un port TCP est joignable (connexion réelle, pas de cache)."""
-    try:
-        sock = socket.create_connection((ip, port), timeout=timeout)
-        sock.close()
-        return True
-    except (OSError, socket.timeout):
-        return False
+C3_SESSION_FRESHNESS = 15
+
+
+def build_machine_status(machine, adapter, app_version: str = "v1"):
+    """Utilise les sessions existantes pour éviter toute connexion de sondage."""
+    last_seen = _ts_value(getattr(adapter, "last_seen", None))
+    if machine.type == "C3":
+        connected = bool(getattr(adapter, "handle", None) and last_seen
+                         and time.time() - last_seen < C3_SESSION_FRESHNESS)
+    elif app_version == "v2" or machine.type in {"PUSH", "TA_PUSH"}:
+        connected = adapter.is_connected()
+    else:
+        connected = bool(getattr(adapter, "monitor_connected", False))
+
+    return {
+        "type": "machine_status_changed",
+        "machineId": machine.id,
+        "alias": machine.alias,
+        "ip": machine.addresseip,
+        "port": machine.port,
+        "machineType": machine.type,
+        "connected": connected,
+        "lastError": getattr(adapter, "monitor_error", "") or getattr(adapter, "last_error", ""),
+        "lastSeen": last_seen,
+        "onlineSince": _ts_value(getattr(adapter, "online_since", None)),
+        "offlineSince": _ts_value(getattr(adapter, "offline_since", None)),
+        "reconnectCount": getattr(adapter, "reconnect_count", 0),
+        "eventCount": getattr(adapter, "event_count", 0),
+        "reason": "connected" if connected else "disconnected",
+        "timestamp": int(time.time()),
+    }
 
 
 def send_machine_status(machine, adapter, app_version: str = "v1"):
-    """Broadcast machine status change to WebSocket clients in real-time."""
-    if app_version == "v2":
-        connected = adapter.is_connected()
-    elif machine.type in {"PUSH", "TA_PUSH"}:
-        connected = adapter.is_connected() if hasattr(adapter, "is_connected") else getattr(adapter, "connected", False)
-    else:
-        connected = _check_tcp(machine.addresseip, int(machine.port))
-
-    payload = {
-        "type": "machine_status_changed",
-        "data": {
-            "machineId": machine.id,
-            "alias": machine.alias,
-            "ip": machine.addresseip,
-            "port": machine.port,
-            "machineType": machine.type,
-            "connected": connected,
-            "lastError": getattr(adapter, "last_error", ""),
-            "lastSeen": _ts_value(getattr(adapter, "last_seen", None)),
-            "onlineSince": _ts_value(getattr(adapter, "online_since", None)),
-            "offlineSince": _ts_value(getattr(adapter, "offline_since", None)),
-            "reconnectCount": getattr(adapter, "reconnect_count", 0),
-            "eventCount": getattr(adapter, "event_count", 0),
-            "reason": "connected" if connected else "disconnected",
-            "timestamp": int(time.time())
-        }
-    }
-    broadcast_ws(payload)
+    broadcast_ws({"type": "machine_status_changed",
+                  "data": build_machine_status(machine, adapter, app_version)})
 
 
 def send_machine_status_from_ctx(ctx, app_version: str = "v1"):
@@ -258,20 +254,22 @@ def send_machine_status_from_ctx(ctx, app_version: str = "v1"):
     send_machine_status(ctx.machine, ctx.adapter, app_version)
 
 
-def start_machine_status_broadcast(get_devices_fn, interval: int = 5):
+def start_machine_status_broadcast(get_devices_fn, interval: int = 5, stop_event=None):
     """
     Lance un thread qui broadcast l'état de toutes les machines toutes les `interval` secondes.
     `get_devices_fn` doit retourner une liste de tuples (machine, adapter, app_version).
     """
+    stopped = stop_event if stop_event is not None else threading.Event()
+
     def _loop():
-        while True:
+        while not stopped.is_set():
             try:
                 devices = get_devices_fn()
                 for machine, adapter, app_version in devices:
                     send_machine_status(machine, adapter, app_version)
             except Exception as e:
                 logger.warning("[Broadcast] Erreur lors du broadcast périodique: %s", e)
-            time.sleep(interval)
+            stopped.wait(interval)
 
     t = threading.Thread(target=_loop, daemon=True, name="MachineStatusBroadcast")
     t.start()
@@ -283,4 +281,4 @@ def get_connected_clients_count() -> int:
 
 
 def is_server_running() -> bool:
-    return _ws_loop is not None and not _ws_loop.is_closed()
+    return _ws_server_ready.is_set() and _ws_loop is not None and not _ws_loop.is_closed()

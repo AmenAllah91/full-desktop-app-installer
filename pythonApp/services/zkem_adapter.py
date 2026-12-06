@@ -149,6 +149,11 @@ class ZkemAdapter(DeviceAdapter):
                 logging.error("SSR_EnableUser a échoué pour le PIN %s, code SDK %s",
                               pin, zkem_last_error(self.zk))
                 return False
+
+            if not self.zk.RefreshData(self.mn):
+                logging.error("RefreshData après activation a échoué pour le PIN %s, code SDK %s",
+                              pin, zkem_last_error(self.zk))
+                return False
         finally:
             if not self.zk.EnableDevice(self.mn, True):
                 raise RuntimeError(
@@ -383,19 +388,38 @@ class ZkemAdapter(DeviceAdapter):
 
     @_ensure_conn
     def unauthorize_user(self, pin) -> bool:
-        """Ajout + règle de validité"""
-        try:
-            s = datetime.strptime("20200101", "%Y%m%d").strftime("%Y-%m-%d 00:00:00")
-            e = datetime.strptime('20200102', "%Y%m%d").strftime("%Y-%m-%d 23:59:59")
-            ok = self.zk.SetUserValidDate(self.mn, int(pin), True, 1, s, e)
-            if not ok:
-                logging.error("SetUserValidDate KO (pin=%s)", pin)
-        except Exception as ex:
-            logging.exception("Date format err: %s", ex)
-            ok = False
+        """Désactive la fiche et retire sa période d'accès sur la borne."""
+        pin = str(pin)
+        expired_start = "2020-01-01 00:00:00"
+        expired_end = "2020-01-02 23:59:59"
 
-        self.zk.EnableDevice(self.mn, True)
-        return ok
+        disabled = self.zk.SSR_EnableUser(self.mn, pin, False)
+        if not disabled:
+            logging.error("SSR_EnableUser(False) a échoué pour le PIN %s, code SDK %s",
+                          pin, zkem_last_error(self.zk))
+        expired = self.zk.SetUserValidDate(self.mn, pin, 1, 1, expired_start, expired_end)
+        if not expired:
+            logging.error("SetUserValidDate a échoué pour le PIN %s, code SDK %s",
+                          pin, zkem_last_error(self.zk))
+        refreshed = self.zk.RefreshData(self.mn)
+        if not refreshed:
+            logging.error("RefreshData après retrait d'accès a échoué pour le PIN %s, code SDK %s",
+                          pin, zkem_last_error(self.zk))
+        if not (disabled and expired and refreshed):
+            return False
+
+        user_info = self.zk.SSR_GetUserInfo(self.mn, pin)
+        valid_date = self.zk.GetUserValidDate(self.mn, pin)
+        try:
+            expiry_confirmed = (valid_date[0] and valid_date[1] == 1
+                                and datetime.strptime(valid_date[4], "%Y-%m-%d %H:%M:%S")
+                                <= datetime.strptime(expired_end, "%Y-%m-%d %H:%M:%S"))
+            if user_info[0] and not user_info[4] and expiry_confirmed:
+                return True
+        except (IndexError, TypeError, ValueError):
+            pass
+        logging.error("Retrait du PIN %s non confirmé par la relecture ZKEM", pin)
+        return False
 
     @staticmethod
     def bytes_to_long_array(template_bytes) -> list[int]:

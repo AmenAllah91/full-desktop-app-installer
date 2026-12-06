@@ -36,7 +36,9 @@ from flask_cors import CORS
 from queue import Queue
 from services.desktop_env import load_desktop_env
 
-from services.websocket import start_ws_server, send_pointage, start_machine_status_broadcast
+from services.websocket import (
+    build_machine_status, is_server_running, send_pointage, start_machine_status_broadcast, start_ws_server,
+)
 from services.zkem_adapter import ZkemAdapter
 from services.adms_adapter import ADMSAdapter
 from services.adms_server import ADMSServer
@@ -819,40 +821,31 @@ def get_devices():
             "original_type": ctx.machine.type,
             "mode": ctx.machine.type,
         }
-        info["connected"] = getattr(adapter, "connected", None)
+        info["connected"] = build_machine_status(ctx.machine, adapter, app_version)["connected"]
         devices.append(info)
     return jsonify({"version": app_version, "devices": devices}), 200
 
 
+def get_machine_status_snapshot():
+    return [build_machine_status(ctx.machine, ctx.adapter, app_version)
+            for ctx in get_all_device_contexts()]
+
+
+@app.route('/health', methods=['GET'])
+def bridge_health():
+    machines = get_machine_status_snapshot()
+    healthy = is_server_running() and not stop_event_monitoring.is_set()
+    return jsonify({
+        "status": "ok" if healthy else "degraded",
+        "instance": os.getenv("DESKTOP_BRIDGE_INSTANCE"),
+        "machinesTotal": len(machines),
+        "machinesConnected": sum(machine["connected"] for machine in machines),
+    }), 200 if healthy else 503
+
+
 @app.route('/api/machines/status', methods=['GET'])
 def get_machines_status():
-    machines = []
-    for ctx in get_all_device_contexts():
-        adapter = ctx.adapter
-        machine = ctx.machine
-        if app_version == "v2":
-            connected = adapter.is_connected()
-            last_seen_ts = int(adapter.last_seen.timestamp()) if adapter.last_seen else None
-        else:
-            connected = getattr(adapter, "connected", False) or (getattr(adapter, "handle", None) is not None)
-            last_seen_ts = None
-        machines.append({
-            "type": "machine_status_changed",
-            "machineId": machine.id,
-            "alias": machine.alias,
-            "ip": machine.addresseip,
-            "port": machine.port,
-            "machineType": machine.type,
-            "connected": connected,
-            "lastError": "",
-            "lastSeen": last_seen_ts,
-            "onlineSince": None,
-            "offlineSince": None,
-            "reconnectCount": 0,
-            "eventCount": 0,
-            "reason": "connected" if connected else "disconnected",
-            "timestamp": int(time.time())
-        })
+    machines = get_machine_status_snapshot()
     return jsonify({"count": len(machines), "machines": machines}), 200
 
 
@@ -875,14 +868,8 @@ def reconnect_machine(machine_id):
             return jsonify({"error": "C3 reconnection failed"}), 500
 
         if mtype == MachineType.STANDALONE_NEW_FIRMWARE.name or mtype == "STANDALONE_NEW_FIRMWARE":
-            adapter = ctx.adapter
-            with ctx.lock:
-                adapter.disconnect()
-                success = adapter.connect()
-            if success:
-                logging.info(f"✅ Standalone {machine_id} reconnecté")
-                return jsonify({"status": "reconnected"}), 200
-            return jsonify({"error": "Standalone reconnection failed"}), 500
+            ctx.zkem_restart_requested = True
+            return jsonify({"status": "reconnecting"}), 202
 
         if mtype in {"PUSH", "TA_PUSH"}:
             if isinstance(ctx.adapter, ADMSAdapter):
@@ -1172,7 +1159,7 @@ if __name__ == '__main__':
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, handle_sigterm)
-    start_ws_server()
+    start_ws_server(get_machine_status_snapshot)
     driver = None
     machineService = AccessMachineService()
 
@@ -1197,8 +1184,10 @@ if __name__ == '__main__':
             level=logging.INFO,
             format="%(asctime)s — %(levelname)s — %(message)s")
 
-        machines = machineService.get_access_machines(gym_branch_id, tenant)
-        print("machines dispo   :", machines)
+        machines = machineService.wait_for_access_machines(
+            gym_branch_id, tenant, stop_event_monitoring,
+        )
+        logging.info("%s machine(s) chargée(s) pour la salle %s", len(machines), gym_branch_id)
 
         initialize_task_queue_db()
         threading.Thread(target=process_device_queue,
@@ -1258,21 +1247,15 @@ if __name__ == '__main__':
         # ───────────────────────────────────────────────────────────────
 
 
-        def _get_all_devices_with_version():
-            return [
-                (ctx.machine, ctx.adapter, app_version)
-                for ctx in get_all_device_contexts()
-            ]
-        start_machine_status_broadcast(_get_all_devices_with_version, interval=5)
+        start_machine_status_broadcast(
+            lambda: [(ctx.machine, ctx.adapter, app_version)
+                     for ctx in get_all_device_contexts()],
+            interval=5,
+            stop_event=stop_event_monitoring,
+        )
 
-        def _get_all_devices_with_version():
-            return [
-                (ctx.machine, ctx.adapter, app_version)
-                for ctx in get_all_device_contexts()
-            ]
-        start_machine_status_broadcast(_get_all_devices_with_version, interval=5)
-
-        free_port(FLASK_PORT)
+        if not os.getenv("DESKTOP_BRIDGE_INSTANCE"):
+            free_port(FLASK_PORT)
         threading.Thread(target=lambda: app.run(
             debug=False, host=FLASK_HOST, port=FLASK_PORT),
                          daemon=True, name="FlaskThread").start()

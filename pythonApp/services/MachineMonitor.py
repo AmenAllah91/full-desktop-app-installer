@@ -5,7 +5,7 @@ import logging
 import socket
 import time
 from ctypes import c_char_p, c_int, c_void_p, create_string_buffer
-from datetime import datetime, timedelta
+from datetime import datetime
 from os import getenv
 from typing import Optional
 
@@ -31,51 +31,43 @@ pl.GetRTLog.restype = c_int
 ACCESS_GRANTED = {0}
 
 
-def is_c3_handle_connected(handle: Optional[c_void_p]) -> bool:
-    if not handle:
-        return False
-    try:
-        buf = create_string_buffer(64)
-        ret = pl.GetRTLog(handle, buf, 64)
-        return ret >= 0
-    except Exception as e:
-        logging.debug(f"Connection test failed: {e}")
-        return False
+def _connect_c3(ctx: DeviceContext, replace_session: bool = False) -> bool:
+    with ctx.lock:
+        if ctx.handle and not replace_session:
+            return True
+        if ctx.handle:
+            try:
+                pl.Disconnect(ctx.handle)
+            finally:
+                ctx.set_handle(None)
+        handle = connect_to_device(
+            ctx.machine.addresseip, str(ctx.machine.port), max_attempts=1,
+            com_key=getattr(ctx.machine, "comKey", None),
+        )
+        if not handle:
+            return False
+        ctx.set_handle(handle)
+        now = time.time()
+        ctx.adapter.connected = True
+        ctx.adapter.last_seen = now
+        ctx.adapter.online_since = now
+        ctx.adapter.offline_since = None
+        ctx.adapter.last_error = ""
+        if replace_session:
+            ctx.adapter.reconnect_count = getattr(ctx.adapter, "reconnect_count", 0) + 1
+        return True
 
 
 def attempt_c3_reconnection(ctx: DeviceContext, max_retries: int = 3) -> bool:
-    ip, port = ctx.machine.addresseip, str(ctx.machine.port)
-
     for attempt in range(max_retries):
         try:
-            logging.info(f"🔄 Reconnexion C3 {attempt + 1}/{max_retries} pour {ip}")
-
-            with ctx.lock:
-                if ctx.handle:
-                    try:
-                        pl.Disconnect(ctx.handle)
-                    except Exception:
-                        pass
-                ctx.set_handle(None)
-
-            new_handle = connect_to_device(ip, port, com_key=getattr(ctx.machine, "comKey", None))
-            if new_handle and is_c3_handle_connected(new_handle):
-                with ctx.lock:
-                    ctx.set_handle(new_handle)
-                logging.info(f"✅ C3 {ip} reconnecté avec succès")
+            if _connect_c3(ctx, replace_session=attempt == 0):
+                send_machine_status_from_ctx(ctx)
                 return True
-            if new_handle:
-                try:
-                    pl.Disconnect(new_handle)
-                except Exception:
-                    pass
-
+        except Exception:
+            logging.exception("Échec de reconnexion C3 %s", ctx.machine.addresseip)
+        if attempt + 1 < max_retries:
             time.sleep(5)
-        except Exception as e:
-            logging.error(f"❌ Échec reconnexion C3 tentative {attempt + 1} pour {ip}: {e}")
-            time.sleep(5)
-
-    logging.error(f"❌ Impossible de reconnecter C3 {ip} après {max_retries} tentatives")
     return False
 
 
@@ -104,15 +96,7 @@ def monitor_machine(ctx: DeviceContext, stop_evt):
     ip, port = ctx.machine.addresseip, str(ctx.machine.port)
     BUF_SZ = 4096
     buf = create_string_buffer(BUF_SZ)
-    TENANT = ctx.tenant
     BRANCH_ID = str(ctx.gymBranchId)
-
-    CONNECTION_CHECK_INTERVAL = 5
-    last_check_time = datetime.now()
-    consecutive_failures = 0
-    max_consecutive_failures = 2
-    last_successful_read = datetime.now()
-    READ_TIMEOUT = 300
 
     def _clean_exit(connected: bool = False, error: str = ""):
         """Nettoie le handle et broadcast le status final avant de sortir."""
@@ -130,92 +114,62 @@ def monitor_machine(ctx: DeviceContext, stop_evt):
         send_machine_status_from_ctx(ctx)
 
     while not stop_evt.is_set():
-        now = datetime.now()
-
-        if now - last_check_time > timedelta(seconds=CONNECTION_CHECK_INTERVAL):
-            if ctx.handle and not is_c3_handle_connected(ctx.handle):
-                consecutive_failures += 1
-                ctx.adapter.connected = False
-                logging.warning(
-                    f"⚠️ C3 {ip} connexion test failed ({consecutive_failures}/{max_consecutive_failures})"
-                )
-                if consecutive_failures >= max_consecutive_failures:
-                    logging.error(f"🚨 C3 {ip} connexion perdue, le thread va s'arrêter (watchdog relancera)")
-                    _clean_exit(connected=False, error=f"Perte de connexion après {consecutive_failures} échecs")
-                    return
-            else:
-                consecutive_failures = 0
-            last_check_time = now
-
-        if ctx.handle and now - last_successful_read > timedelta(seconds=READ_TIMEOUT):
-            logging.warning(f"⏰ C3 {ip} timeout de lecture ({READ_TIMEOUT}s), le thread va s'arrêter")
-            _clean_exit(connected=False, error=f"Timeout de lecture après {READ_TIMEOUT}s")
-            return
-
-        if ctx.handle is None:
-            h = connect_to_device(ip, port, com_key=getattr(ctx.machine, "comKey", None))
-            if h:
-                with ctx.lock:
-                    ctx.set_handle(h)
-                last_successful_read = datetime.now()
-                consecutive_failures = 0
-                logging.info(f"🔌 C3 {ip} connecté")
-                ctx.adapter.connected = True
-                ctx.adapter.last_seen = time.time()
-                ctx.adapter.online_since = time.time()
-                ctx.adapter.offline_since = None
-                ctx.adapter.last_error = ""
-                send_machine_status_from_ctx(ctx)
-            else:
-                time.sleep(1)
-                continue
-
         try:
-            ret = pl.GetRTLog(ctx.handle, buf, BUF_SZ)
-            if ret > 0:
-                last_successful_read = datetime.now()
-                consecutive_failures = 0
-                raw = buf.value.decode(errors="ignore")
-                if not is_event(raw):
-                    continue
-
-                pin, dt, state, door_id, card_no = parse_c3_line(raw)
-
-                if door_id == 1:
-                    porte = DoorType.ENTREE if ctx.machine.door1 == 1 else DoorType.SORTIE
-                elif door_id == 2:
-                    porte = DoorType.ENTREE if ctx.machine.door2 == 1 else DoorType.SORTIE
-                elif door_id == 3:
-                    porte = DoorType.ENTREE if ctx.machine.door3 == 1 else DoorType.SORTIE
-                elif door_id == 4:
-                    porte = DoorType.ENTREE if ctx.machine.door4 == 1 else DoorType.SORTIE
-                else:
-                    porte = DoorType.ENTREE
-
-                payload = make_rt_json(
-                    machine_id=ctx.machine.id,
-                    ip=ip,
-                    mtype="C3",
-                    pin=pin,
-                    state_code=state,
-                    dt=dt.strftime("%Y-%m-%d %H:%M:%S"),
-                    door_id=door_id,
-                    card_no=card_no,
-                    gym_branch_id=BRANCH_ID,
-                    porte_type=porte.value,
-                )
-
-                payload_dict = json.loads(payload)
-                diffuser_pointage(payload_dict, BRANCH_ID, ctx.machine.id,
-                                   send_pointage, send_pointage_http)
-
+            with ctx.lock:
+                if not _connect_c3(ctx):
+                    _clean_exit(error="Connexion C3 indisponible")
+                    return
+                ret = pl.GetRTLog(ctx.handle, buf, BUF_SZ)
+            if ret >= 0:
                 ctx.adapter.last_seen = time.time()
-                ctx.adapter.event_count += 1
-                logging.debug("Pointage C3 transmis pour la machine %s", ctx.machine.id)
+            if ret > 0:
+                raw = buf.value.decode(errors="replace")
+                for line in raw.splitlines():
+                    if not is_event(line):
+                        continue
+                    try:
+                        pin, dt, state, door_id, card_no = parse_c3_line(line)
+                    except ValueError:
+                        logging.warning("Trame de pointage C3 invalide sur %s", ip)
+                        continue
+
+                    if door_id == 1:
+                        porte = DoorType.ENTREE if ctx.machine.door1 == 1 else DoorType.SORTIE
+                    elif door_id == 2:
+                        porte = DoorType.ENTREE if ctx.machine.door2 == 1 else DoorType.SORTIE
+                    elif door_id == 3:
+                        porte = DoorType.ENTREE if ctx.machine.door3 == 1 else DoorType.SORTIE
+                    elif door_id == 4:
+                        porte = DoorType.ENTREE if ctx.machine.door4 == 1 else DoorType.SORTIE
+                    else:
+                        porte = DoorType.ENTREE
+
+                    payload = make_rt_json(
+                        machine_id=ctx.machine.id,
+                        ip=ip,
+                        mtype="C3",
+                        pin=pin,
+                        state_code=state,
+                        dt=dt.strftime("%Y-%m-%d %H:%M:%S"),
+                        door_id=door_id,
+                        card_no=card_no,
+                        gym_branch_id=BRANCH_ID,
+                        porte_type=porte.value,
+                    )
+
+                    payload_dict = json.loads(payload)
+                    diffuser_pointage(payload_dict, BRANCH_ID, ctx.machine.id,
+                                       send_pointage, send_pointage_http)
+
+                    ctx.adapter.event_count += 1
+                    logging.debug("Pointage C3 transmis pour la machine %s", ctx.machine.id)
 
             elif ret == 0:
-                last_successful_read = datetime.now()
-                time.sleep(2.0 if throttle_event.is_set() else 0.2)
+                stop_evt.wait(2.0 if throttle_event.is_set() else 0.2)
+            elif ret == -2:
+                if not attempt_c3_reconnection(ctx, max_retries=2):
+                    _clean_exit(error="Session C3 expirée, reconnexion impossible")
+                    return
             else:
                 logging.warning(f"GetRTLog returned error {ret} for {ip}")
                 _clean_exit(connected=False, error=f"GetRTLog error: {ret}")

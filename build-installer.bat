@@ -2,7 +2,11 @@
 setlocal enabledelayedexpansion
 
 :: Configuration
-set VERSION=1.0.0
+for /f "delims=" %%v in ('node -p "require('./electron-app/package.json').version"') do set "VERSION=%%v"
+if not defined VERSION (
+    echo Electron version could not be read.
+    exit /b 1
+)
 set APP_NAME=YoGym
 set OUTPUT_DIR=build-output
 set ELECTRON_APP_DIR=electron-app
@@ -148,93 +152,16 @@ if not exist "%ELECTRON_APP_DIR%" (
 )
 
 cd /d "%ELECTRON_APP_DIR%"
-echo 📦 Installing npm dependencies...
-call npm install
-if errorlevel 1 (
-    echo ❌ npm install failed!
+call npm ci
+if errorlevel 1 exit /b 1
+call npm run build -- --dir
+if errorlevel 1 exit /b 1
+if not exist "dist\win-unpacked\%APP_NAME%.exe" (
+    echo Electron executable missing from dist\win-unpacked.
     exit /b 1
 )
-
-echo 🔍 Checking available npm scripts...
-call npm run --silent
-
-echo 🔨 Building Electron app...
-:: Check if build script exists
-call npm run build --dry-run >nul 2>&1
-if errorlevel 1 (
-    echo ⚠️ No 'build' script found in package.json
-    echo 🔍 Looking for alternative build commands...
-
-    :: Try alternative build commands
-    call npm run dist --dry-run >nul 2>&1
-    if not errorlevel 1 (
-        echo 🔨 Running 'npm run dist' instead...
-        call npm run dist
-    ) else (
-        call npm run make --dry-run >nul 2>&1
-        if not errorlevel 1 (
-            echo 🔨 Running 'npm run make' instead...
-            call npm run make
-        ) else (
-            call npm run package --dry-run >nul 2>&1
-            if not errorlevel 1 (
-                echo 🔨 Running 'npm run package' instead...
-                call npm run package
-            ) else (
-                call npm run electron:build --dry-run >nul 2>&1
-                if not errorlevel 1 (
-                    echo 🔨 Running 'npm run electron:build' instead...
-                    call npm run electron:build
-                ) else (
-                    echo ❌ No build script found! Available scripts:
-                    call npm run
-
-                    echo.
-                    echo 📄 Contents of package.json:
-                    type package.json
-
-                    echo.
-                    echo ⚠️ Proceeding without building Electron app...
-                    mkdir "dist\win-unpacked" 2>nul
-                    echo Placeholder > "dist\win-unpacked\README.txt"
-                )
-            )
-        )
-    )
-) else (
-    call npm run build
-)
-
-:: Look for build output in various potential locations
-if exist "dist\win-unpacked" (
-    echo ✅ Found build output in dist\win-unpacked
-    if not exist "..\%OUTPUT_DIR%\electron" mkdir "..\%OUTPUT_DIR%\electron" 2>nul
-    xcopy /e /i /y "dist\win-unpacked" "..\%OUTPUT_DIR%\electron"
-) else if exist "out\win-unpacked" (
-    echo ✅ Found build output in out\win-unpacked
-    if not exist "..\%OUTPUT_DIR%\electron" mkdir "..\%OUTPUT_DIR%\electron" 2>nul
-    xcopy /e /i /y "out\win-unpacked" "..\%OUTPUT_DIR%\electron"
-) else if exist "dist\win" (
-    echo ✅ Found build output in dist\win
-    if not exist "..\%OUTPUT_DIR%\electron" mkdir "..\%OUTPUT_DIR%\electron" 2>nul
-    xcopy /e /i /y "dist\win" "..\%OUTPUT_DIR%\electron"
-) else if exist "build" (
-    echo ✅ Found build output in build directory
-    if not exist "..\%OUTPUT_DIR%\electron" mkdir "..\%OUTPUT_DIR%\electron" 2>nul
-    xcopy /e /i /y "build" "..\%OUTPUT_DIR%\electron"
-) else (
-    echo ⚠️ Electron build directory not found!
-    echo 🔍 Looking for any output directories...
-    dir dist /b 2>nul
-    dir out /b 2>nul
-    dir build /b 2>nul
-
-    echo.
-    echo 📑 Creating placeholder Electron files...
-    if not exist "..\%OUTPUT_DIR%\electron" mkdir "..\%OUTPUT_DIR%\electron" 2>nul
-    echo This is a placeholder for the Electron app > "..\%OUTPUT_DIR%\electron\%APP_NAME%.exe"
-    echo The Electron build process failed - please check the package.json file > "..\%OUTPUT_DIR%\electron\README.txt"
-)
+xcopy /e /i /y "dist\win-unpacked" "..\%OUTPUT_DIR%\electron"
+if errorlevel 1 exit /b 1
 
 cd ..
 echo.
@@ -431,7 +358,11 @@ echo 📝 Generating NSIS installer script...
 (
     echo ^^!include "MUI2.nsh"
     echo Name "%APP_NAME%"
-    echo OutFile "%APP_NAME%Installer.exe"
+    echo OutFile "%APP_NAME%Installer-%VERSION%.exe"
+    echo VIProductVersion "%VERSION%.0"
+    echo VIAddVersionKey "ProductName" "%APP_NAME%"
+    echo VIAddVersionKey "FileDescription" "%APP_NAME% Desktop"
+    echo VIAddVersionKey "FileVersion" "%VERSION%"
     echo InstallDir "$PROGRAMFILES\%APP_NAME%"
     echo CRCCheck on
     echo SilentInstall normal
@@ -447,10 +378,13 @@ echo 📝 Generating NSIS installer script...
     echo.
     echo Section "Main Application"
     echo   SetOutPath "$INSTDIR"
-    echo   SetOverwrite ifnewer
+    echo   SetOverwrite on
     echo.
     echo   ; Electron app files
-    echo   File /r "*.*"
+    echo   File /r /x ".env" "*.*"
+    echo   IfFileExists "$INSTDIR\.env" config_exists
+    echo   File /nonfatal ".env"
+    echo   config_exists:
     echo.
     echo   ; Create logs directory
     echo   CreateDirectory "$INSTDIR\logs"
@@ -481,7 +415,9 @@ echo 📝 Generating NSIS installer script...
     echo SectionEnd
     echo.
     echo Function .onInstSuccess
+    echo   IfSilent finished
     echo   MessageBox MB_OK "Installation completed successfully!"
+    echo   finished:
     echo FunctionEnd
     echo.
     echo ^^!insertmacro MUI_LANGUAGE "English"
@@ -518,7 +454,7 @@ if %NSIS_FOUND%==1 (
         exit /b 1
     )
 ) else (
-    echo ❌ NSIS (makensis.exe) not found! 
+    echo ❌ NSIS makensis.exe not found!
     echo Please install NSIS from https://nsis.sourceforge.io/Download
     echo.
     echo To continue without NSIS, copying files to output directory...
@@ -530,8 +466,8 @@ if %NSIS_FOUND%==1 (
     exit /b 0
 )
 
-if exist "%APP_NAME%Installer.exe" (
-    move "%APP_NAME%Installer.exe" ..
+if exist "%APP_NAME%Installer-%VERSION%.exe" (
+    move "%APP_NAME%Installer-%VERSION%.exe" ..
 )
 
 cd ..
@@ -541,7 +477,7 @@ echo.
 echo 🎉 Installer created successfully!
 echo.
 echo 📦 Output Location:
-echo %cd%\%APP_NAME%Installer.exe
+echo %cd%\%APP_NAME%Installer-%VERSION%.exe
 echo.
 echo ✅ Installation will include:
 echo - Electron app (%APP_NAME%.exe)

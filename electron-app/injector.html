@@ -1,20 +1,41 @@
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="fr">
 <head>
-    <meta charset="UTF-8">
-    <script>
-        const config = JSON.parse(require('fs').readFileSync('config.json', 'utf-8'));
-        localStorage.setItem('realm', config.tenant);
-        localStorage.setItem('GYM_BRANCH_ID', config.gymBranchId);
-        localStorage.setItem('currentGymBranchId', config.gymBranchId);
-        localStorage.setItem('TENANT', config.tenant);
-
-        setTimeout(() => {
-            location.href = 'https://integration.yogym.co';
-        }, 100);
-    </script>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+    <title>Configuration du poste</title>
+    <style>
+        body { font: 15px system-ui; margin: 24px; }
+        label, input { display: block; }
+        input { margin: 4px 0 12px; width: 95%; }
+        #error { color: #a11; min-height: 1.3em; }
+    </style>
 </head>
 <body>
-<p>Initialisation de la session, redirection...</p>
+    <h1>Configuration du poste</h1>
+    <form id="config">
+        <label for="tenant">Tenant</label>
+        <input id="tenant" name="tenant" required>
+        <label for="branch">Numéro de salle</label>
+        <input id="branch" name="gymBranchId" inputmode="numeric" pattern="[0-9]+" required>
+        <button>Enregistrer</button>
+        <p id="error" role="alert"></p>
+    </form>
+    <script>
+        const form = document.querySelector('#config');
+        const button = form.querySelector('button');
+        form.addEventListener('submit', async event => {
+            event.preventDefault();
+            button.disabled = true;
+            let message;
+            try {
+                message = await window.desktopConfiguration.save(Object.fromEntries(new FormData(form)));
+            } catch {
+                message = 'Le service de configuration ne répond pas.';
+            }
+            document.querySelector('#error').textContent = message || '';
+            if (message) button.disabled = false;
+        });
+    </script>
 </body>
 </html>
