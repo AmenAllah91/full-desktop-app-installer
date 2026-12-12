@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="fr">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'">
+    <title>Démarrage de Yo Club</title>
+    <style>
+        :root {
+            color-scheme: light;
+            font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+            color: #2c2c2c;
+            background: #fff;
+        }
+        body {
+            display: grid;
+            min-height: 100vh;
+            margin: 0;
+            place-items: center;
+        }
+        main {
+            box-sizing: border-box;
+            width: min(500px, calc(100% - 2rem));
+            padding: clamp(1.5rem, 4vw, 2rem);
+            border: 1px solid #e1e4e8;
+            border-radius: 8px;
+            box-shadow: 0 4px 6px #0000001a;
+            text-align: center;
+        }
+        .logo {
+            display: block;
+            width: min(220px, 100%);
+            height: auto;
+            margin: 0 auto 1.5rem;
+        }
+        .spinner {
+            width: 2rem;
+            height: 2rem;
+            margin: 0 auto 1rem;
+            box-sizing: border-box;
+            border: 3px solid #ffe3d5;
+            border-top-color: #ff6a21;
+            border-radius: 50%;
+            animation: spin .85s linear infinite;
+        }
+        p { margin: 0; color: #666; line-height: 1.5; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+    </style>
+</head>
+<body>
+    <main role="status">
+        <img class="logo" src="resources/yoclublogo.png" alt="Yo Club" width="7665" height="2631">
+        <div class="spinner" aria-hidden="true"></div>
+        <p>Démarrage de l’interface et du serveur local…</p>
+    </main>
+</body>
+</html>
