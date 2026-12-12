@@ -7,8 +7,12 @@ const path = require('node:path');
 const { createUpdater } = require('./updater');
 
 const FRONTEND_URL = 'http://localhost:4200';
-const ICON = path.join(__dirname, 'resources', 'yogymlogo.ico');
-const userData = app.getPath('userData');
+const FRONTEND_PROBE = 'http://127.0.0.1:4200/';
+const BACKEND_PROBE = 'http://127.0.0.1:8081/';
+const ICON = path.join(__dirname, 'resources', 'yoclub.ico');
+const userData = path.join(app.getPath('appData'), 'YoGym');
+fs.mkdirSync(userData, { recursive: true });
+app.setPath('userData', userData);
 const configPath = path.join(userData, 'config.json');
 const healthInterval = 10000;
 const startupGrace = 30000;
@@ -225,9 +229,48 @@ function showWindow() {
     window?.focus();
 }
 
+function checkStartupService(url, isReady) {
+    return new Promise(resolve => {
+        const request = http.get(url, { signal: AbortSignal.timeout(1500) }, response => {
+            const ready = isReady(response);
+            response.destroy();
+            resolve(ready);
+        });
+        request.once('error', () => resolve(false));
+    });
+}
+
+async function loadFrontendWhenReady(target) {
+    const isOpen = () => !shuttingDown && !target.isDestroyed();
+    const showStartup = () => target.loadFile(path.join(__dirname, 'startup.html'));
+
+    await showStartup();
+    while (isOpen()) {
+        const [frontendReady, backendReady] = await Promise.all([
+            checkStartupService(FRONTEND_PROBE, response =>
+                response.statusCode === 200 && /^text\/html\b/i.test(response.headers['content-type'] ?? '')),
+            // Spring Security may answer 401 or 403 at the API root.
+            checkStartupService(BACKEND_PROBE, response =>
+                response.statusCode >= 200 && response.statusCode < 500),
+        ]);
+        if (!isOpen()) return;
+        if (frontendReady && backendReady) {
+            try {
+                await target.loadURL(FRONTEND_URL);
+                return;
+            } catch (error) {
+                if (!isOpen()) return;
+                console.warn('Chargement du frontend à réessayer', error.message);
+                await showStartup();
+            }
+        }
+        await new Promise(resolve => setTimeout(resolve, 750));
+    }
+}
+
 function createWindow() {
     window = new BrowserWindow({
-        width: 1920, height: 1200, icon: ICON,
+        width: 1920, height: 1200, icon: ICON, backgroundColor: '#ffffff',
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
             sandbox: true, contextIsolation: true, nodeIntegration: false,
@@ -241,7 +284,9 @@ function createWindow() {
         }
     });
     window.once('closed', () => { window = undefined; });
-    window.loadURL(FRONTEND_URL).catch(error => console.error('Angular local indisponible', error.message));
+    loadFrontendWhenReady(window).catch(error => {
+        if (!shuttingDown && window) console.error('Écran de démarrage indisponible', error);
+    });
 }
 
 function getUpdateOrigin() {
@@ -266,7 +311,7 @@ async function confirmAndInstall() {
     if (state?.status !== 'ready') return { started: false, error: 'NOT_READY' };
     const options = {
         type: 'question', buttons: ['Installer', 'Annuler'], defaultId: 1, cancelId: 1,
-        title: 'Mise à jour du poste', message: 'Installer YoGym ' + state.version + ' ?',
+        title: 'Mise à jour du poste', message: 'Installer Yo Club ' + state.version + ' ?',
         detail: 'Le pont biométrique sera interrompu pendant l’installation.',
     };
     const { response } = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
@@ -282,7 +327,7 @@ function refreshTray() {
     const label = state?.status === 'ready' ? 'Mise à jour ' + state.version + ' prête'
         : state?.status === 'downloading' ? 'Téléchargement ' + state.progress + ' %'
         : updater ? 'Mise à jour · ' + state.status : 'Canal de mise à jour non configuré';
-    tray.setToolTip('YoGym ' + app.getVersion() + ' · ' + bridgeState.state);
+    tray.setToolTip('Yo Club ' + app.getVersion() + ' · ' + bridgeState.state);
     tray.setContextMenu(Menu.buildFromTemplate([
         { label: 'Pont · ' + bridgeState.state, enabled: false },
         { label, enabled: false },
@@ -291,7 +336,7 @@ function refreshTray() {
         { label: 'Installer la mise à jour', enabled: state?.status === 'ready',
           click: () => confirmAndInstall().catch(error => console.error(error)) },
         { type: 'separator' },
-        { label: 'Afficher YoGym', click: showWindow },
+        { label: 'Afficher Yo Club', click: showWindow },
         { label: 'Quitter', click: () => app.quit() },
     ]));
 }

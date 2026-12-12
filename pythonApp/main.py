@@ -10,6 +10,7 @@ import logging
 import time
 import json
 import sqlite3
+import shutil
 import subprocess
 import socket
 from http.server import HTTPServer, SimpleHTTPRequestHandler
@@ -192,24 +193,39 @@ def start_spring():
 
         encrypted_key = encrypt_key(h2_key, encryption_password)
 
-        subprocess.Popen(
-            [
-                "java",
-                f"-DGYM_KEY={encrypted_key}",
-                f"-DGYM_KEY_PASS={encryption_password}",
-                "-jar",
-                spring_jar,
-                "--spring.profiles.active=desktop"
-            ],
-            creationflags=subprocess.CREATE_NO_WINDOW
-        )
-        os.environ.pop("GYM_KEY", None)
-        os.environ.pop("GYM_KEY_PASS", None)
-        encrypted_key = None
-        encryption_password = None
+        java_home = os.environ.get("JAVA_HOME")
+        java = os.path.join(java_home, "bin", "java.exe") if java_home else None
+        if not java or not os.path.isfile(java):
+            java = shutil.which("java.exe")
+        if not java:
+            print("Java 17 introuvable : vérifiez JAVA_HOME ou PATH", file=sys.stderr)
+            return
 
-    if not wait_for_spring_boot(host="127.0.0.1", port=8081, timeout=300):
-        print("Spring Boot n'a pas démarré correctement, vérifiez les logs")
+        log_path = os.path.join(get_app_data_dir(), "spring-boot.log")
+        try:
+            with open(log_path, "w", encoding="utf-8") as log:
+                spring_process = subprocess.Popen(
+                    [
+                        java,
+                        "-jar",
+                        spring_jar,
+                        "--spring.profiles.active=desktop",
+                        "--server.address=127.0.0.1",
+                    ],
+                    env={**os.environ, "GYM_KEY": encrypted_key, "GYM_KEY_PASS": encryption_password},
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
+        except OSError as error:
+            print(f"Impossible de démarrer Spring Boot : {error}", file=sys.stderr)
+            return
+
+    else:
+        return
+
+    if not wait_for_spring_boot(host="127.0.0.1", port=8081, timeout=300, process=spring_process):
+        print(f"Spring Boot indisponible. Journal : {log_path}", file=sys.stderr)
     else:
         print("Spring Boot backend started")
 
@@ -1117,10 +1133,12 @@ def soft_restart():
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
-def wait_for_spring_boot(host="127.0.0.1", port=8081, timeout=120):
+def wait_for_spring_boot(host="127.0.0.1", port=8081, timeout=120, process=None):
     """Attend que Spring Boot écoute sur le port donné, timeout en secondes."""
     start_time = time.time()
     while True:
+        if process is not None and process.poll() is not None:
+            return False
         try:
             with socket.create_connection((host, port), timeout=1):
                 print(f"Spring Boot prêt sur {host}:{port}")

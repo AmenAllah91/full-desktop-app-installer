@@ -1,5 +1,5 @@
 {
-  "name": "YoGym",
+  "name": "yoclub",
   "version": "1.0.0",
   "description": "A desktop application for managing biometric machines",
   "main": "main.js",
@@ -22,26 +22,28 @@
   },
   "build": {
     "appId": "com.biometric.machinemanager",
-    "productName": "YoGym",
+    "productName": "Yo Club",
     "directories": {
       "output": "dist"
     },
     "win": {
       "target": "nsis",
-      "icon": "./resources/yogymlogo.ico"
+      "icon": "./resources/yoclub.ico"
     },
     "nsis": {
-      "installerIcon": "./resources/yogymlogo.ico",
-      "uninstallerIcon": "./resources/yogymlogo.ico",
-      "installerHeaderIcon": "./resources/yogymlogo.ico",
-      "uninstallDisplayName": "YoGym"
+      "installerIcon": "./resources/yoclub.ico",
+      "uninstallerIcon": "./resources/yoclub.ico",
+      "installerHeaderIcon": "./resources/yoclub.ico",
+      "uninstallDisplayName": "Yo Club"
     },
     "files": [
       "main.js",
       "preload.js",
       "updater.js",
       "injector.html",
-      "resources/yogymlogo.ico"
+      "startup.html",
+      "resources/yoclub.ico",
+      "resources/yoclublogo.png"
     ]
   },
   "dependencies": {

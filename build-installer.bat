@@ -1,18 +1,25 @@
 @echo off
 setlocal enabledelayedexpansion
+cd /d "%~dp0" || exit /b 1
 
 :: Configuration
-for /f "delims=" %%v in ('node -p "require('./electron-app/package.json').version"') do set "VERSION=%%v"
+for /f "delims=" %%v in ('node -p "JSON.parse(require('fs').readFileSync('electron-app/package.json','utf8')).version"') do set "VERSION=%%v"
 if not defined VERSION (
     echo Electron version could not be read.
     exit /b 1
 )
-set APP_NAME=YoGym
+set "APP_NAME=Yo Club"
+set "INSTALLER_NAME=YoClubInstaller-%VERSION%.exe"
 set OUTPUT_DIR=build-output
 set ELECTRON_APP_DIR=electron-app
 set PYTHON_APP_DIR=pythonApp
 set SETUP_DLLS_DIR=setupDlls
 set RESOURCES_DIR=resources
+
+if /i "%~1"=="--nsis" (
+    cd /d "%OUTPUT_DIR%" || exit /b 1
+    goto :package_installer
+)
 
 echo 🛠️  Starting automated build process for %APP_NAME% v%VERSION%
 echo.
@@ -245,10 +252,12 @@ if exist "resources" (
     echo This is a placeholder for resources > "installer\resources\README.txt"
 )
 
-echo Cloning & building Angular application...
+echo Cloning ^& building Angular application...
 
 :: Remove existing folder if exists
 cd ..
+if not defined ANGULAR_SOURCE if exist "%~dp0..\gym\empire-gym-app-front\angular.json" set "ANGULAR_SOURCE=%~dp0..\gym\empire-gym-app-front"
+if defined ANGULAR_SOURCE goto :build_local_angular
 if exist "angular-temp" rmdir /s /q "angular-temp"
 if exist "angular-dist" rmdir /s /q "angular-dist"
 
@@ -276,6 +285,20 @@ cd ..
 mkdir "angular-dist\" 2>nul
 xcopy /e /i /y "angular-temp\dist\*" "angular-dist"
 if exist "angular-temp" rmdir /s /q "angular-temp"
+goto :angular_build_completed
+
+:build_local_angular
+echo Building Angular source from "%ANGULAR_SOURCE%"...
+cd /d "%ANGULAR_SOURCE%" || exit /b 1
+if not exist "node_modules\.bin\ng.cmd" (
+    call npm ci
+    if errorlevel 1 exit /b 1
+)
+call "node_modules\.bin\ng.cmd" build --output-path "%~dp0angular-dist\yo-gym"
+if errorlevel 1 exit /b 1
+cd /d "%~dp0" || exit /b 1
+
+:angular_build_completed
 echo Angular build completed!
 cd /d "%OUTPUT_DIR%"
 echo.
@@ -303,7 +326,7 @@ if exist "..\angular-dist" (
 
 
 
-echo Cloning & building Spring Boot application...
+echo Cloning ^& building Spring Boot application...
 
 :: Remove existing folder if exists
 cd ..
@@ -353,17 +376,35 @@ if exist "..\spring-boot\gym-management-app-0.0.1-SNAPSHOT.jar" (
 
 echo.
 
+:package_installer
+for %%F in (
+    "%APP_NAME%.exe"
+    "resources\app.asar"
+    "pythonApp.exe"
+    "setupDlls.exe"
+    "angular-dist\yo-gym\index.html"
+    "angular-dist\yo-gym\assets\images\yoclub.ico"
+    "spring-boot\gym-management-app-0.0.1-SNAPSHOT.jar"
+) do (
+    if not exist "installer\%%~F" (
+        echo Missing installer file: installer\%%~F
+        exit /b 1
+    )
+)
+
 :: Step 7: Create NSIS Installer Script
 echo 📝 Generating NSIS installer script...
 (
     echo ^^!include "MUI2.nsh"
     echo Name "%APP_NAME%"
-    echo OutFile "%APP_NAME%Installer-%VERSION%.exe"
+    echo OutFile "..\%INSTALLER_NAME%"
     echo VIProductVersion "%VERSION%.0"
     echo VIAddVersionKey "ProductName" "%APP_NAME%"
     echo VIAddVersionKey "FileDescription" "%APP_NAME% Desktop"
     echo VIAddVersionKey "FileVersion" "%VERSION%"
-    echo InstallDir "$PROGRAMFILES\%APP_NAME%"
+    echo VIAddVersionKey "LegalCopyright" "Copyright Kamdigis.dev"
+    echo InstallDir "$PROGRAMFILES\YoGym"
+    echo Icon "angular-dist\yo-gym\assets\images\yoclub.ico"
     echo CRCCheck on
     echo SilentInstall normal
     echo RequestExecutionLevel admin
@@ -381,7 +422,7 @@ echo 📝 Generating NSIS installer script...
     echo   SetOverwrite on
     echo.
     echo   ; Electron app files
-    echo   File /r /x ".env" "*.*"
+    echo   File /r /x ".env" /x "installer.nsi" "*.*"
     echo   IfFileExists "$INSTDIR\.env" config_exists
     echo   File /nonfatal ".env"
     echo   config_exists:
@@ -456,18 +497,12 @@ if %NSIS_FOUND%==1 (
 ) else (
     echo ❌ NSIS makensis.exe not found!
     echo Please install NSIS from https://nsis.sourceforge.io/Download
-    echo.
-    echo To continue without NSIS, copying files to output directory...
-    copy /y * ..
-    mkdir ..\resources 2>nul
-    xcopy /e /i /y resources\* ..\resources\
-    cd ..
-    echo ✅ Files copied to %cd%
-    exit /b 0
+    exit /b 1
 )
 
-if exist "%APP_NAME%Installer-%VERSION%.exe" (
-    move "%APP_NAME%Installer-%VERSION%.exe" ..
+if not exist "..\%INSTALLER_NAME%" (
+    echo NSIS did not produce the installer.
+    exit /b 1
 )
 
 cd ..
@@ -477,13 +512,13 @@ echo.
 echo 🎉 Installer created successfully!
 echo.
 echo 📦 Output Location:
-echo %cd%\%APP_NAME%Installer-%VERSION%.exe
+echo %cd%\%INSTALLER_NAME%
 echo.
 echo ✅ Installation will include:
 echo - Electron app (%APP_NAME%.exe)
 echo - Python backend (pythonApp.exe)
 echo - SDK files (resources directory)
 echo - SetupDlls.exe for SDK setup
-echo - Desktop & Start menu shortcuts
+echo - Desktop ^& Start menu shortcuts
 echo.
 echo 🚀 Run the installer to complete installation
